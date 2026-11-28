@@ -258,11 +258,11 @@ static void publishSharedStatus()
     if(!p || !gStatusPageEnabled || !g.submit)return;
     uint32_t issued=0,g_ret=0,r_ret[2]={0,0};
     const bool ok=g.submit->softwareFenceStatus(&issued,&g_ret,r_ret);
-    const bool poisoned=!ok || g.submit->poisoned() || g.submit->preemptDead();
+    const bool poisoned=!ok || g.submit->poisoned();
     uint32_t flags=0;
     if(poisoned)flags|=NativeAdrenoStatusPoisoned;
     else if(g.interrupts && g.wake_by_interrupt)flags|=NativeAdrenoStatusIrqRetire;
-    if(g.submit->preemption())flags|=NativeAdrenoStatusPreemption;
+    if(g.submit->preemption() && !g.submit->preemptDead())flags|=NativeAdrenoStatusPreemption;
     const uint32_t s=__atomic_load_n(&p->seq,__ATOMIC_RELAXED);
     __atomic_store_n(&p->seq,s+1u,__ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE); /* prevent payload stores reordering before odd seq */
