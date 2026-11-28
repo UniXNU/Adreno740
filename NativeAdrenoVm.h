@@ -65,7 +65,7 @@ extern "C" volatile uint32_t native_adreno_sync_audit[6];
  * and the driver's own synchronized buffers are cleaned and invalidated at every map, unmap and submission like memory nobody
  * declared. */
 extern "C" volatile uint32_t native_adreno_maint_all;
-/* OPT-A1: gpu-maint-scoped=0/1 (read at first use; ~0 until then; default 0; overridden by gpu-maint-all=1). */
+/* OPT-A1: gpu-maint-scoped=0/1 (read at first use; ~0 until then; default 1 after #678/#681 KEEP; overridden by gpu-maint-scoped=0 or gpu-maint-all=1). */
 extern "C" volatile uint32_t native_adreno_maint_scoped;
 /* OBS-3 submit manifest stats & OPT-A1 scoped maintenance skip counters.
  * [0] = all processes, [1] = render server (WindowServer, stats_slot_ == 0).

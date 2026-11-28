@@ -205,6 +205,8 @@ int main()
     const uint64_t boC = importWritable(p, 0x10200000, 65536, 0x830000); (void)boC;
     /* Total live impw = 16 + 32 + 64 = 112 KiB */
 
+    /* Tests 2..8 verify legacy count-only mode (gpu-maint-scoped=0); Test 9..10 verify default=1 & scoped=1. */
+    native_adreno_maint_scoped = 0;
     /* 2. Legacy Method 5 submit: counts no_man, zero savings, identical physical maintenance. */
     NativeAdrenoAbiSubmit leg{};
     leg.buffer_count = 1;
@@ -385,7 +387,8 @@ int main()
     {
         resetObs3Stats();
         native_adreno_maint_all = 0;
-        native_adreno_maint_scoped = 1;
+        /* Verify default (no gpu-maint-scoped boot-arg -> 1 after #678/#681 KEEP). */
+        native_adreno_maint_scoped = ~0u;
         Path p3;
         initPath(p3, 0 /* WS */);
 

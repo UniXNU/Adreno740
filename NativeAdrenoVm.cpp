@@ -33,7 +33,7 @@ static bool maintainScoped()
 {
     if(native_adreno_maint_scoped==~0u) {
         static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-maint-scoped";
-        uint32_t scoped=0;PE_parse_boot_argn(kArg,&scoped,sizeof scoped);
+        uint32_t scoped=1;PE_parse_boot_argn(kArg,&scoped,sizeof scoped);
         native_adreno_maint_scoped=scoped?1:0;
     }
     return native_adreno_maint_scoped!=0 && !maintainAll();
