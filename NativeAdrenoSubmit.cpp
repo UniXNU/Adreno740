@@ -241,6 +241,137 @@ void NativeAdrenoSubmit::noteJobTime(const Job &job,uint32_t stamped,uint64_t st
         native_adreno_job_time[7]=m+1;
     }
 }
+/* M4.8 Component C: lock-free one-shot display fence watch (GopFramebuffer <-> Adreno740). */
+namespace {
+struct DisplayWatch {
+    void (*cb)(void *);
+    void *ctx;
+    uint32_t r0Target;
+    uint32_t r1Target;
+    uint32_t globalTarget;
+    uint32_t useSurface;
+    uint32_t armed;
+    uint32_t seq;
+    uint32_t inFlight;
+    uint32_t lastSeq;
+    uint32_t lastValid;
+    uint32_t lastRingDone[2];
+    uint32_t lastGlobalRetired;
+};
+DisplayWatch gDisplayWatch={};
+
+bool displayWatchReached(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface,
+    const uint32_t ringDone[2],uint32_t globalRetired)
+{
+    if(useSurface) {
+        const bool r0=(r0Target==0) || (int32_t(ringDone[0]-r0Target)>=0);
+        const bool r1=(r1Target==0) || (int32_t(ringDone[1]-r1Target)>=0);
+        return r0 && r1;
+    }
+    return int32_t(globalRetired-globalTarget)>=0;
+}
+
+void publishDisplayProgress(const uint32_t ringDone[2],uint32_t globalRetired)
+{
+    __atomic_fetch_add(&gDisplayWatch.lastSeq,1u,__ATOMIC_ACQ_REL);
+    __atomic_store_n(&gDisplayWatch.lastRingDone[0],ringDone[0],__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.lastRingDone[1],ringDone[1],__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.lastGlobalRetired,globalRetired,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.lastValid,1u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDisplayWatch.lastSeq,1u,__ATOMIC_RELEASE);
+}
+
+void resetDisplayProgress()
+{
+    __atomic_fetch_add(&gDisplayWatch.lastSeq,1u,__ATOMIC_ACQ_REL);
+    __atomic_store_n(&gDisplayWatch.lastValid,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.lastRingDone[0],0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.lastRingDone[1],0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.lastGlobalRetired,0u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDisplayWatch.lastSeq,1u,__ATOMIC_RELEASE);
+}
+
+void fireDisplayWatchIfClaimed()
+{
+    uint32_t expected=1u;
+    if(!__atomic_compare_exchange_n(&gDisplayWatch.armed,&expected,0u,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+        return;
+    // Dekker SEQ_CST pair with unregister: either unregister sees inFlight>0 and waits, or we see cb==nullptr.
+    __atomic_fetch_add(&gDisplayWatch.inFlight,1u,__ATOMIC_SEQ_CST);
+    void (*cb)(void *)=__atomic_load_n(&gDisplayWatch.cb,__ATOMIC_SEQ_CST);
+    void *ctx=__atomic_load_n(&gDisplayWatch.ctx,__ATOMIC_ACQUIRE);
+    if(cb)cb(ctx);
+    __atomic_fetch_sub(&gDisplayWatch.inFlight,1u,__ATOMIC_RELEASE);
+}
+}
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx)
+{
+    if(!cb) {
+        __atomic_store_n(&gDisplayWatch.armed,0u,__ATOMIC_SEQ_CST);
+        __atomic_store_n(&gDisplayWatch.cb,static_cast<void (*)(void *)>(nullptr),__ATOMIC_SEQ_CST);
+        while(__atomic_load_n(&gDisplayWatch.inFlight,__ATOMIC_SEQ_CST)!=0u) {}
+        __atomic_store_n(&gDisplayWatch.ctx,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&gDisplayWatch.armed,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.ctx,ctx,__ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.cb,cb,__ATOMIC_RELEASE);
+}
+extern "C" void native_adreno_disarm_display_watch(void)
+{
+    __atomic_store_n(&gDisplayWatch.armed,0u,__ATOMIC_RELEASE);
+}
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface)
+{
+    __atomic_store_n(&gDisplayWatch.armed,0u,__ATOMIC_RELEASE);
+    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_ACQ_REL);
+    __atomic_store_n(&gDisplayWatch.r0Target,r0Target,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.r1Target,r1Target,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.globalTarget,globalTarget,__ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.useSurface,useSurface?1u:0u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.armed,1u,__ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for(unsigned attempt=0;attempt<4;++attempt) {
+        const uint32_t ls1=__atomic_load_n(&gDisplayWatch.lastSeq,__ATOMIC_ACQUIRE);
+        if(ls1&1u)continue;
+        if(!__atomic_load_n(&gDisplayWatch.lastValid,__ATOMIC_RELAXED))break;
+        const uint32_t done[2]={
+            __atomic_load_n(&gDisplayWatch.lastRingDone[0],__ATOMIC_RELAXED),
+            __atomic_load_n(&gDisplayWatch.lastRingDone[1],__ATOMIC_RELAXED),
+        };
+        const uint32_t retired=__atomic_load_n(&gDisplayWatch.lastGlobalRetired,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(__atomic_load_n(&gDisplayWatch.lastSeq,__ATOMIC_ACQUIRE)!=ls1)continue;
+        if(displayWatchReached(r0Target,r1Target,globalTarget,useSurface,done,retired))
+            fireDisplayWatchIfClaimed();
+        break;
+    }
+}
+void NativeAdrenoSubmit::checkDisplayWatch(bool forceWake)
+{
+    if(!__atomic_load_n(&gDisplayWatch.cb,__ATOMIC_ACQUIRE))return;
+    uint32_t submitted=0,retired=0,done[2]={0,0};
+    const bool known=fenceProgress(&submitted,&retired,done);
+    if(known)publishDisplayProgress(done,retired);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if(!__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE))return;
+    if(forceWake) {
+        fireDisplayWatchIfClaimed();
+        return;
+    }
+    if(!known)return;
+    const uint32_t s1=__atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE);
+    if(s1&1u)return;
+    const uint32_t r0Target=__atomic_load_n(&gDisplayWatch.r0Target,__ATOMIC_RELAXED);
+    const uint32_t r1Target=__atomic_load_n(&gDisplayWatch.r1Target,__ATOMIC_RELAXED);
+    const uint32_t globalTarget=__atomic_load_n(&gDisplayWatch.globalTarget,__ATOMIC_RELAXED);
+    const bool useSurface=__atomic_load_n(&gDisplayWatch.useSurface,__ATOMIC_RELAXED)!=0u;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE)!=s1)return;
+    if(displayWatchReached(r0Target,r1Target,globalTarget,useSurface,done,retired))
+        fireDisplayWatchIfClaimed();
+}
 IOReturn NativeAdrenoSubmit::poison()
 {
     poisoned_=true;return kIOReturnIOError;
@@ -267,6 +398,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;rings_[0]=ring;ring_count_=1;attached_=true;stats_={};table_vm_=vm;
+    resetDisplayProgress();
     if(!native_adreno_tl && native_adreno_diag) {   /* the jobs' timeline is a diagnostic (diag=1) */
         const uint32_t cap=16384;
         volatile uint64_t (*memory)[8]=(volatile uint64_t (*)[8])IOMallocZero(sizeof(uint64_t)*8*cap);
@@ -488,6 +620,7 @@ bool NativeAdrenoSubmit::surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,
     if(!info)return false;
     *info={};
     if(!fenceProgress(&info->global_submitted,&info->global_retired,info->ring_done))return false;
+    publishDisplayProgress(info->ring_done,info->global_retired);
     info->recovery_epoch=recovery_epoch_;
     if(preemption())info->flags|=(1u<<3);
     for(const auto &job:jobs_) {
@@ -598,6 +731,7 @@ IOReturn NativeAdrenoSubmit::detach()
 {
     if(poisoned_ || outstanding())return kIOReturnBusy;
     if(!attached_)return kIOReturnNotReady;
+    resetDisplayProgress();
     attached_=false;vm_=nullptr;ring_=nullptr;return kIOReturnSuccess;
 }
 bool NativeAdrenoSubmit::queueOutstanding(uint64_t queue) const
@@ -1092,6 +1226,7 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
     IOReturn status=release(*job);
     if(status)return status;
     ++stats_.completed;
+    checkDisplayWatch(false);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::waitAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
@@ -1131,6 +1266,7 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
     }
     /* A ring that went idle leaves the CP to the other ring's queued work (driveSwitch decides by priority). */
     driveSwitch(nullptr);
+    checkDisplayWatch(false);
     return kIOReturnSuccess;
 }
 bool NativeAdrenoSubmit::madeProgress()
@@ -1306,9 +1442,10 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     ++stats_.restarts;
     ++recovery_epoch_;
+    checkDisplayWatch(true);
     return kIOReturnSuccess;
 }
 
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
-    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;}
+    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;checkDisplayWatch(true);}
 }

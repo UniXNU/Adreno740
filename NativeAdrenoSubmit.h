@@ -22,6 +22,10 @@ struct NativeAdrenoSurfaceFenceInfo {
     uint32_t detail_state;     /* 0=notpub, 1=trylock_busy, 2=ok, 3=unknown */
     uint32_t flags;            /* bit0=fallback_job, bit1=matched_r0, bit2=matched_r1, bit3=preemption_on */
 };
+/* M4.8 Component C: lock-free GPU fence-completion watch hooks for GopFramebuffer direct scanout. */
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx);
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface);
+extern "C" void native_adreno_disarm_display_watch(void);
 /* Coherence samples (int-070): [0] submissions sampled; [1..3] the last one's first IB word through the kernel's cacheable alias,
  * through DRAM before and through DRAM after the CPU cache maintenance of every mapped BO (~0 when unreadable); [4] samples whose
  * three values differ and [5..7] the first such sample. */
@@ -168,6 +172,7 @@ private:
     uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_nudges_=0;
     uint32_t dropped_jobs_=0;   /* jobs ended without retiring: their process's address space was out of use */
     void markPreemptDead(uint32_t reason);
+    void checkDisplayWatch(bool forceWake=false);
     NativeAdrenoRing *ringOfFence(uint32_t fence) const;
     unsigned ringForPriority() const;
     bool completeSwitch();

@@ -763,6 +763,65 @@ int main()
             clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==2);
         }
         std::puts("PASS P0-4 gpu-preempt-aging-us tunable, restore_wptr_/keepalive barrier, and idle-stuck yield recovery");
+        /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
+         * one-shot delivery, disarm, Dekker already-done wake, and recovery force-wake). */
+        {
+        struct WakeSpy { unsigned calls=0; };
+        auto wakeCb=[](void *ctx) { ++static_cast<WakeSpy *>(ctx)->calls; };
+        WakeSpy spy;
+        native_adreno_register_display_wake(wakeCb,&spy);
+        /* 1. Dual-ring per-surface watch fires when ring 0 reaches target even while ring 1 is still pending. */
+        {
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0,hf=0;
+            clock_us=1000;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==0);
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf,&ringclock)==0);
+            NativeAdrenoSurfaceFenceInfo sfi={};
+            CHECK(p.submit.surfaceFenceProgress(0,0,0,&sfi));
+            /* Arm per-surface watch for ring 0 target hf (ring 1 target 0). */
+            native_adreno_arm_display_watch(hf,0,hf,true);
+            CHECK(spy.calls==0);
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==0);
+            /* Ring 0 completes hf while ring 1 job lf is STILL unfinished -> surface watch wakes once! */
+            fencemem[0]=p.ring.writePointer();fencemem[1]=hf;
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==1);
+            /* One-shot: subsequent retireCompleted does not fire again. */
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==1);
+            /* Global watch for hf still waits until ring 1 lf finishes too! */
+            native_adreno_arm_display_watch(0,0,hf,false);
+            CHECK(spy.calls==1);
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==1);
+            lowfence[0]=low.writePointer();lowfence[1]=lf;
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==2);
+            /* Dekker already-reached check: arming after fence already retired fires immediately once. */
+            native_adreno_arm_display_watch(hf,0,hf,true);
+            CHECK(spy.calls==3);
+            /* Disarm prevents firing when fence subsequently completes. */
+            uint32_t hf2=0;
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf2,&ringclock)==0);
+            native_adreno_arm_display_watch(hf2,0,hf2,true);
+            native_adreno_disarm_display_watch();
+            fencemem[0]=p.ring.writePointer();fencemem[1]=hf2;
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==3);
+            /* Recovery force-wakes an armed watch even if target not reached. */
+            uint32_t hf3=0;
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf3,&ringclock)==0);
+            native_adreno_arm_display_watch(hf3,0,hf3,true);
+            CHECK(spy.calls==3);
+            auto restartHook=[](void *,NativeAdrenoRing *r,uint32_t done)->IOReturn { return r->restart(done); };
+            NativeAdrenoRecovery recOut={};
+            CHECK(p.submit.recover(restartHook,nullptr,&ringclock,&recOut,0)==0);
+            CHECK(spy.calls==4);
+        }
+        native_adreno_register_display_wake(nullptr,nullptr);
+        /* Unregistered callback never fires. */
+        native_adreno_arm_display_watch(1,0,1,true);
+        CHECK(spy.calls==4);
+        native_adreno_disarm_display_watch();
+        std::puts("PASS M4.8 Component C display fence-watch hooks");
+        }
     }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }
