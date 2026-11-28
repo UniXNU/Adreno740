@@ -13,7 +13,7 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
 extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
 extern "C" {volatile uint64_t native_adreno_maint_kind[8][3];volatile uint64_t native_adreno_maint_walk[8];
-    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint64_t native_adreno_obs3_stats[2][24]{};}
+    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint64_t native_adreno_obs3_stats[2][24]{};}
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 /* Whether the kernel's cacheable physical aperture covers a page. It does not for memory outside the kernel's DRAM (pool BOs, the
  * firmware framebuffer): no CPU cache line of such a page is the kernel's to compare or maintain, and only the board's uncached
@@ -28,6 +28,15 @@ static bool maintainAll()
         native_adreno_maint_all=all?1:0;
     }
     return native_adreno_maint_all!=0;
+}
+static bool maintainScoped()
+{
+    if(native_adreno_maint_scoped==~0u) {
+        static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-maint-scoped";
+        uint32_t scoped=0;PE_parse_boot_argn(kArg,&scoped,sizeof scoped);
+        native_adreno_maint_scoped=scoped?1:0;
+    }
+    return native_adreno_maint_scoped!=0 && !maintainAll();
 }
 /* A synchronized driver buffer is left out of the passes while nothing says otherwise: its writers cleaned what they stored
  * (NativeAdrenoMemory::declareSynchronized), so no CPU cache holds a line the GPU has not seen. The audit of the first submissions
@@ -617,6 +626,103 @@ IOReturn NativeAdrenoVm::acquireImported()
     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws)
+{
+    if(!resolved || !resolved->complete || !maintainScoped())return publishMapped();
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    sync();
+    native_adreno_maint_walk[0]=native_adreno_maint_walk[0]+1;
+    native_adreno_maint_walk[2]=native_adreno_maint_walk[2]+objects_;
+    native_adreno_maint_walk[1]=native_adreno_maint_walk[1]+care_count_;
+    uint64_t skipped=0;
+    for(size_t i=0;i<care_count_;++i) {
+        const Mapping &m=mappings_[care_[i]];
+        if(!(m.work&WorkSubmit) || !m.memory)continue;
+        if(!m.memory->imported()) {
+            /* Owned non-coherent BOs are never in m2v imported-BO manifests: always maintain whole BO. */
+            if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+                return fail(ArmSmmu4KIoError);
+            noteKind(m.kind,m.memory->bytes());
+            continue;
+        }
+        const uint64_t bo_bytes=m.memory->bytes();
+        bool matched=false;
+        uint64_t min_lo=bo_bytes,max_hi=0;
+        uint8_t acc=0;
+        for(uint32_t ei=0;ei<resolved->count;++ei) {
+            if(resolved->entries[ei].vm_handle!=m.handle)continue;
+            const uint8_t eacc=resolved->entries[ei].access&3u;
+            if(!eacc)continue;
+            const uint64_t lo=(uint64_t)resolved->entries[ei].offset_pages<<12;
+            uint64_t hi=((uint64_t)resolved->entries[ei].offset_pages+(uint64_t)resolved->entries[ei].page_count)<<12;
+            if(hi>bo_bytes)hi=bo_bytes;
+            if(lo<hi) {
+                if(!matched || lo<min_lo)min_lo=lo;
+                if(!matched || hi>max_hi)max_hi=hi;
+                acc|=eacc;
+                matched=true;
+            }
+        }
+        if(!matched || max_hi<=min_lo) {
+            ++skipped;
+            native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
+            continue;
+        }
+        const bool gpu_writes=(acc&2u)!=0;
+        const size_t sub_bytes=(size_t)(max_hi-min_lo);
+        if(m.memory->publishForDevice((size_t)min_lo,sub_bytes,gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+            return fail(ArmSmmu4KIoError);
+        noteKind(m.kind,sub_bytes);
+    }
+    native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(uint32_t)submit_skips_;
+    for(unsigned k=0;k<NativeAdrenoKindCount;++k)
+        native_adreno_maint_kind[k][2]=native_adreno_maint_kind[k][2]+(kind_count_[k]-kind_work_[k]);
+    if(skipped) {
+        native_adreno_obs3_stats[0][22]=native_adreno_obs3_stats[0][22]+skipped;
+        if(is_ws)native_adreno_obs3_stats[1][22]=native_adreno_obs3_stats[1][22]+skipped;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::acquireImportedScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws)
+{
+    if(!manifest.complete || !maintainScoped())return acquireImported();
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    sync();
+    native_adreno_maint_walk[3]=native_adreno_maint_walk[3]+1;
+    native_adreno_maint_walk[4]=native_adreno_maint_walk[4]+care_count_;
+    uint64_t skipped=0;
+    for(size_t i=0;i<care_count_;++i) {
+        const Mapping &m=mappings_[care_[i]];
+        if(!(m.work&WorkComplete) || !m.memory)continue;
+        const uint64_t bo_bytes=m.memory->bytes();
+        bool matched=false;
+        uint64_t min_lo=bo_bytes,max_hi=0;
+        for(uint32_t ei=0;ei<manifest.count;++ei) {
+            if(manifest.entries[ei].vm_handle!=m.handle)continue;
+            if(!(manifest.entries[ei].access&2u))continue; /* GPU WRITE only */
+            const uint64_t lo=(uint64_t)manifest.entries[ei].offset_pages<<12;
+            uint64_t hi=((uint64_t)manifest.entries[ei].offset_pages+(uint64_t)manifest.entries[ei].page_count)<<12;
+            if(hi>bo_bytes)hi=bo_bytes;
+            if(lo<hi) {
+                if(!matched || lo<min_lo)min_lo=lo;
+                if(!matched || hi>max_hi)max_hi=hi;
+                matched=true;
+            }
+        }
+        if(!matched || max_hi<=min_lo) {
+            ++skipped;
+            continue;
+        }
+        if(m.memory->acquireDeviceWrites((size_t)min_lo,(size_t)(max_hi-min_lo),NativeAdrenoPhaseComplete))
+            return fail(ArmSmmu4KIoError);
+    }
+    native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
+    if(skipped) {
+        native_adreno_obs3_stats[0][23]=native_adreno_obs3_stats[0][23]+skipped;
+        if(is_ws)native_adreno_obs3_stats[1][23]=native_adreno_obs3_stats[1][23]+skipped;
+    }
+    return kIOReturnSuccess;
+}
 
 static bool obs3MergeEntry(NativeAdrenoSubmitManifest *m,uint64_t vm_handle,uint32_t off_p,uint32_t cnt_p,uint8_t access)
 {
@@ -749,6 +855,11 @@ void NativeAdrenoVm::obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,Native
             const Mapping &m=mappings_[care_[i]];
             if(!(m.work&WorkSubmit) || !m.memory)continue;
             const uint64_t bo_bytes=m.memory->bytes();
+            if(!m.memory->imported()) {
+                scoped_submit_bytes+=bo_bytes;
+                scoped_wholebo_bytes+=bo_bytes;
+                continue;
+            }
             bool matched=false;
             uint64_t min_lo=bo_bytes,max_hi=0;
             uint8_t acc=0;

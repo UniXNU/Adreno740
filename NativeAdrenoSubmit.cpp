@@ -521,7 +521,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
         if(retired)status=retired;else ++stats_.references_retired;
     }
     if(status)return poison();
-    if(vm->acquireImported())return poison();
+    if(vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();
     vm->obs3AuditComplete(job.manifest,job.is_ws);
     {
         uint64_t start=0,end=0;
@@ -695,8 +695,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     static uint32_t coherence_turn;
     const bool sample=!(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
-    IOReturn status=vm_->publishMapped();
-    if(!status)vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
+    vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
+    IOReturn status=vm_->publishMappedScoped(&pending_manifest_,is_ws);
     if(!status && sample) {
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;

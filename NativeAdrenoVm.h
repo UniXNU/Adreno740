@@ -64,13 +64,16 @@ extern "C" volatile uint32_t native_adreno_sync_audit[6];
  * and the driver's own synchronized buffers are cleaned and invalidated at every map, unmap and submission like memory nobody
  * declared. */
 extern "C" volatile uint32_t native_adreno_maint_all;
-/* OBS-3 shadow submit manifest (count-only; zero cache-maintenance lines skipped in M3).
+/* OPT-A1: gpu-maint-scoped=0/1 (read at first use; ~0 until then; default 0; overridden by gpu-maint-all=1). */
+extern "C" volatile uint32_t native_adreno_maint_scoped;
+/* OBS-3 submit manifest stats & OPT-A1 scoped maintenance skip counters.
  * [0] = all processes, [1] = render server (WindowServer, stats_slot_ == 0).
  * Slots: 0 total, 1 with_manifest, 2 complete, 3 no_man, 4 unbound, 5 dgc, 6 heap,
  *        7 unres, 8 trunc, 9 alias_uncertain, 10 chunk_split, 11 inv_handle,
  *        12 actual_sub_kib, 13 scoped_sub_kib, 14 scoped_wholebo_kib, 15 scoped_ro_clean_kib,
  *        16 actual_comp_kib, 17 scoped_comp_kib, 18 alias_merged,
- *        19 max_accesses_seen, 20 max_care_impw_seen, 21 ws_pid. */
+ *        19 max_accesses_seen, 20 max_care_impw_seen, 21 ws_pid,
+ *        22 opt_a1_submit_skipped, 23 opt_a1_complete_skipped. */
 extern "C" volatile uint64_t native_adreno_obs3_stats[2][24];
 struct NativeAdrenoManifestEntry {
     uint64_t vm_handle;
@@ -200,7 +203,11 @@ public:
      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
     IOReturn acquireImported();
-    /* OBS-3 count-only shadow audit alongside unchanged publishMapped() / acquireImported(). */
+    /* OPT-A1: manifest-scoped cache maintenance (falls back to full publishMapped/acquireImported
+     * whenever !complete, gpu-maint-scoped=0, or gpu-maint-all=1; owned BOs are never skipped). */
+    IOReturn publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws);
+    IOReturn acquireImportedScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws);
+    /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
                          int32_t owner_pid,bool is_ws);
     void obs3AuditComplete(const NativeAdrenoSubmitManifest &manifest,bool is_ws);

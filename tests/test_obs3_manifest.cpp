@@ -10,6 +10,8 @@
 
 extern "C" volatile uint32_t native_adreno_io_coherent;
 extern "C" volatile uint32_t native_adreno_coherent_skips[4];
+extern "C" volatile uint32_t native_adreno_maint_all;
+extern "C" volatile uint32_t native_adreno_maint_scoped;
 extern "C" volatile uint64_t native_adreno_obs3_stats[2][24];
 extern "C" volatile uint64_t native_adreno_maint_kind[8][3];
 
@@ -25,7 +27,14 @@ extern "C" void native_adreno_submit_rejected(uint32_t, uint32_t, uint32_t,
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
 
+struct MaintEvent {
+    uint64_t addr;
+    size_t bytes;
+    NativeAdrenoCacheOperation op;
+};
 static uint64_t gPhysMaintCalls = 0;
+static std::vector<MaintEvent> gPhysLog;
+static std::vector<MaintEvent> gOwnedLog;
 
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 { CHECK(out); *out = {}; return kIOReturnSuccess; }
@@ -35,6 +44,7 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *mapping, size_t bytes, NativeAdren
     CHECK(mapping && bytes && !(((uintptr_t)mapping | bytes) & 4095));
     CHECK(op == NativeAdrenoClean || op == NativeAdrenoCleanInvalidate || op == NativeAdrenoInvalidate);
     ++fixture.cache_calls;
+    gOwnedLog.push_back({(uint64_t)(uintptr_t)mapping, bytes, op});
     return kIOReturnSuccess;
 }
 
@@ -43,6 +53,7 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical, size_t bytes, Nati
     CHECK(bytes && !((physical | bytes) & 4095));
     CHECK(op == NativeAdrenoClean || op == NativeAdrenoCleanInvalidate || op == NativeAdrenoInvalidate);
     ++gPhysMaintCalls;
+    gPhysLog.push_back({physical, bytes, op});
     return kIOReturnSuccess;
 }
 
@@ -367,6 +378,164 @@ int main()
     }
     CHECK(p2.client.close() == kIOReturnSuccess);
 
-    std::printf("PASS: test_obs3_manifest (ABI layout, query flag, legacy Method 5, Method 19 complete subrange/RO/W, alias closure, incomplete/unknown-handle graceful fallback, wire rejections, WS vs non-WS split, zero maintenance skipped)\n");
+    /* 9. OPT-A1: Scoped import rw cache maintenance (gpu-maint-scoped=0/1, RO clean-only,
+     *    RW clean-invalidate, unmatched skip, alias closure, owned BO never skipped,
+     *    incomplete fallback, gpu-maint-all=1 hard override). */
+    {
+        resetObs3Stats();
+        native_adreno_maint_all = 0;
+        native_adreno_maint_scoped = 1;
+        Path p3;
+        initPath(p3, 0 /* WS */);
+
+        /* Allocate 1 owned IB BO (4 KiB) + 5 imported BOs.
+         * IOMemoryDescriptor places page k at physical_base + 2 * 4096 * k. */
+        NativeAdrenoAbiBoAllocReply ib3{};
+        CHECK(p3.client.allocBo(&ib_alloc, &ib3) == kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ib3_map{ib3.handle, 0x800000, 3, 0, 2, 0};
+        NativeAdrenoAbiBoMapReply ib3_mapped{};
+        CHECK(p3.client.mapBo(&ib3_map, &ib3_mapped) == kIOReturnSuccess);
+
+        const uint64_t physA = fixture.next_physical;
+        const uint64_t sA = importWritable(p3, 0x10000000, 16384, 0x810000);
+        const uint64_t physB = fixture.next_physical;
+        const uint64_t sB = importWritable(p3, 0x10100000, 32768, 0x820000);
+        const uint64_t physC = fixture.next_physical;
+        const uint64_t sC = importWritable(p3, 0x10200000, 65536, 0x830000);
+        const uint64_t physD = fixture.next_physical;
+        const uint64_t sD = importWritable(p3, 0x10300000, 16384, 0x840000);
+        /* Force sE page 0 to alias sD page 1 (physD + 0x2000). */
+        const uint64_t physE = physD + 0x2000;
+        fixture.next_physical = physE;
+        const uint64_t sE = importWritable(p3, 0x10400000, 16384, 0x850000);
+        fixture.next_physical = physD + 0x40000;
+
+        /* Also distrust WC so owned ib3 enters WorkSubmit (!imported()) and MUST NOT be skipped! */
+        p3.vm.distrustWriteCombined();
+
+        auto sumPages = [](const std::vector<MaintEvent> &log, uint64_t base, uint32_t p0, uint32_t p1,
+                           NativeAdrenoCacheOperation want_op, uint64_t *other_ops) {
+            uint64_t bytes = 0;
+            for (const auto &ev : log) {
+                for (uint32_t k = p0; k < p1; ++k) {
+                    const uint64_t pg = base + (uint64_t)k * 8192ULL;
+                    if (ev.addr == pg && ev.bytes == 4096) {
+                        if (ev.op == want_op) bytes += ev.bytes;
+                        else if (other_ops) *other_ops += ev.bytes;
+                    }
+                }
+            }
+            return bytes;
+        };
+
+        /* 9a. Scoped complete submit + complete. */
+        NativeAdrenoAbiSubmitManifest sman{};
+        sman.base.buffer_count = 1;
+        sman.base.buffers[0] = {ib3.handle, 0x800000, 256};
+        sman.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        sman.access_count = 3;
+        sman.accesses[0] = {sA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead)};
+        sman.accesses[1] = {sB, 2, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        sman.accesses[2] = {sD, 0, makePagesFlags(2, NativeAdrenoAccessFlagWrite)};
+
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p3.client.dispatch(NativeAdrenoMethodSubmitManifest, &sman, sizeof(sman), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        /* Verify submit physical maintenance:
+         * - sA: ONLY pages [1..3) = 8 KiB with NativeAdrenoClean (RO!); pages 0 and 3 untouched!
+         * - sB: ONLY pages [2..6) = 16 KiB with NativeAdrenoCleanInvalidate (RW); pages 0,1,6,7 untouched!
+         * - sC: 0 bytes (unmatched skipped!)
+         * - sD: pages [0..2) = 8 KiB with NativeAdrenoCleanInvalidate
+         * - sE: page [0..1) = 4 KiB (physD + 0x2000) with NativeAdrenoCleanInvalidate (alias closed!)
+         * - owned ib3 (4 KiB WC distrusted): maintained via physical pages (CleanInvalidate) -> NOT skipped! */
+        uint64_t wrong_op = 0;
+        CHECK(sumPages(gPhysLog, physA, 1, 3, NativeAdrenoClean, &wrong_op) == 8192 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physA, 0, 1, NativeAdrenoClean, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physA, 3, 4, NativeAdrenoClean, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physB, 2, 6, NativeAdrenoCleanInvalidate, &wrong_op) == 16384 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physB, 0, 2, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physB, 6, 8, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physC, 0, 16, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        /* sD page 0 maintained once (4 KiB); physD+0x2000 maintained twice (sD page 1 + aliased sE page 0 = 8 KiB); sD pages 2..3 untouched */
+        CHECK(sumPages(gPhysLog, physD, 0, 1, NativeAdrenoCleanInvalidate, &wrong_op) == 4096 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physE, 0, 1, NativeAdrenoCleanInvalidate, &wrong_op) == 8192 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physD, 2, 4, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        /* Total maint bytes on submit = 8K (A) + 16K (B) + 8K (D) + 4K (E) + 4K (owned ib3) = 40 KiB (vs 148 KiB full!) */
+        uint64_t total_sub_bytes = 0;
+        for (const auto &ev : gPhysLog) total_sub_bytes += ev.bytes;
+        for (const auto &ev : gOwnedLog) total_sub_bytes += ev.bytes;
+        CHECK(total_sub_bytes == 40960);
+        CHECK(native_adreno_obs3_stats[0][22] == 1 && native_adreno_obs3_stats[1][22] == 1); /* 1 skipped (sC) */
+
+        /* Completion: ONLY GPU-written imported BOs (sB 16K, sD 8K, aliased sE 4K = 28 KiB).
+         * sA (RO) and sC (unmatched) MUST be skipped (2 skipped)! */
+        gPhysLog.clear(); gOwnedLog.clear();
+        fencemem[1] = rep.fence;
+        CHECK(p3.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(sumPages(gPhysLog, physA, 0, 4, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physB, 2, 6, NativeAdrenoCleanInvalidate, &wrong_op) == 16384 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physC, 0, 16, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physD, 0, 1, NativeAdrenoCleanInvalidate, &wrong_op) == 4096 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physE, 0, 1, NativeAdrenoCleanInvalidate, &wrong_op) == 8192 && wrong_op == 0);
+        uint64_t total_comp_bytes = 0;
+        for (const auto &ev : gPhysLog) total_comp_bytes += ev.bytes;
+        CHECK(total_comp_bytes == 28672);
+        CHECK(native_adreno_obs3_stats[0][23] == 2 && native_adreno_obs3_stats[1][23] == 2); /* sA (RO) + sC (unmatched) */
+
+        /* 9b. Incomplete manifest under gpu-maint-scoped=1 falls back to exact legacy full-table maintenance! */
+        NativeAdrenoAbiSubmitManifest inc_man = sman;
+        inc_man.manifest_flags = NativeAdrenoManifestFlagHasManifest | ((1u << 0) << NativeAdrenoManifestReasonShift);
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p3.client.dispatch(NativeAdrenoMethodSubmitManifest, &inc_man, sizeof(inc_man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        uint64_t inc_sub_bytes = 0;
+        for (const auto &ev : gPhysLog) inc_sub_bytes += ev.bytes;
+        for (const auto &ev : gOwnedLog) inc_sub_bytes += ev.bytes;
+        CHECK(inc_sub_bytes == 151552); /* 144 KiB imported + 4 KiB owned = 148 KiB */
+
+        gPhysLog.clear();
+        fencemem[1] = rep.fence;
+        CHECK(p3.execbuf.retireCompleted() == kIOReturnSuccess);
+        uint64_t inc_comp_bytes = 0;
+        for (const auto &ev : gPhysLog) inc_comp_bytes += ev.bytes;
+        CHECK(inc_comp_bytes == 147456); /* 144 KiB all 5 imported BOs */
+
+        /* 9c. gpu-maint-all=1 hard override forces full-table maintenance even with complete manifest & gpu-maint-scoped=1. */
+        native_adreno_maint_all = 1;
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p3.client.dispatch(NativeAdrenoMethodSubmitManifest, &sman, sizeof(sman), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        uint64_t all_sub_bytes = 0;
+        for (const auto &ev : gPhysLog) all_sub_bytes += ev.bytes;
+        for (const auto &ev : gOwnedLog) all_sub_bytes += ev.bytes;
+        CHECK(all_sub_bytes >= 151552);
+        gPhysLog.clear();
+        fencemem[1] = rep.fence;
+        CHECK(p3.execbuf.retireCompleted() == kIOReturnSuccess);
+        uint64_t all_comp_bytes = 0;
+        for (const auto &ev : gPhysLog) all_comp_bytes += ev.bytes;
+        CHECK(all_comp_bytes == 147456);
+
+        /* 9d. gpu-maint-scoped=0 matches legacy full-table maintenance bit-for-bit. */
+        native_adreno_maint_all = 0;
+        native_adreno_maint_scoped = 0;
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p3.client.dispatch(NativeAdrenoMethodSubmitManifest, &sman, sizeof(sman), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        uint64_t off_sub_bytes = 0;
+        for (const auto &ev : gPhysLog) off_sub_bytes += ev.bytes;
+        for (const auto &ev : gOwnedLog) off_sub_bytes += ev.bytes;
+        CHECK(off_sub_bytes == 151552);
+        gPhysLog.clear();
+        fencemem[1] = rep.fence;
+        CHECK(p3.execbuf.retireCompleted() == kIOReturnSuccess);
+        uint64_t off_comp_bytes = 0;
+        for (const auto &ev : gPhysLog) off_comp_bytes += ev.bytes;
+        CHECK(off_comp_bytes == 147456);
+
+        for (uint64_t h : {ib3.handle, sA, sB, sC, sD, sE}) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p3.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+        CHECK(p3.client.close() == kIOReturnSuccess);
+    }
+
+    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped RO-clean/RW-civac/skip/alias/owned-preserve/incomplete-fallback/maint-all-override/scoped-off)\n");
     return 0;
 }
