@@ -121,10 +121,15 @@ public:
     IOReturn executedTable(uint64_t *ttbr0);
     /* The write pointer that waits for a switch (a ring that is not the CP's own appends without moving CP_RB_WPTR). */
     bool restorePending() const {return restore_wptr_;}
+    /* Clears a deferred WPTR restore once writePreemptWptr() handed next_ to a triggered switch. */
+    void clearRestoreWptr() {restore_wptr_=false;}
     void setCurrent(bool current) {current_=current;}
     bool current() const {return current_;}
     /* Gives the waiting write pointer again; after a switch into this ring, and after a restart. */
     IOReturn restoreWptr();
+    /* Wakes an idle SQE parked at RPTR == WPTR == hw_wptr with STOP armed: flushes deferred words when next_ != hw_wptr,
+     * or appends a bare 5-dword CP_CONTEXT_SWITCH_YIELD and advances CP_RB_WPTR when next_ == hw_wptr. */
+    IOReturn nudgePreemptYield(uint32_t hw_wptr);
     /* Fills this ring's preemption record (msm's a6xx_preempt_record): its base, its read-pointer shadow, its BV shadow, its CP_RB_CNTL
      * and the write pointer the CP resumes at. */
     IOReturn writePreemptRecord(uint8_t *record) const;
