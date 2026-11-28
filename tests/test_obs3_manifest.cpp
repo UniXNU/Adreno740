@@ -799,6 +799,130 @@ int main()
         CHECK(p10.client.close() == kIOReturnSuccess);
     }
 
-    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d)\n");
+    /* Test 11: OPT-E1 per-surface producer fence tracking (exact match, non-match, read-only,
+     * two-ring preemption isolation, cross-ring write, incomplete-manifest fallback). */
+    {
+        Path p11;
+        initPath(p11, 0); /* WindowServer slot */
+        /* Configure second preemption ring (ring=1) for two-ring isolation testing. */
+        static uint32_t ring1mem[8192], fence1mem[1024];
+        static uint8_t rec0[256], rec1[256], smmu0[64], smmu1[64];
+        std::memset(ring1mem, 0, sizeof(ring1mem));
+        std::memset(fence1mem, 0, sizeof(fence1mem));
+        std::memset(rec0, 0, sizeof(rec0));
+        std::memset(rec1, 0, sizeof(rec1));
+        std::memset(smmu0, 0, sizeof(smmu0));
+        std::memset(smmu1, 0, sizeof(smmu1));
+        CHECK(p11.ring.setPreempt(0x140000, 0x142000, 0x110000) == kIOReturnSuccess);
+        NativeAdrenoRing ring1;
+        CHECK(ring1.attach(&ringio, &ringcache, ring1mem, sizeof(ring1mem), 0x120000,
+                           fence1mem, sizeof(fence1mem), 0x128000) == kIOReturnSuccess);
+        CHECK(ring1.setPreempt(0x141000, 0x143000, 0x130000) == kIOReturnSuccess);
+        NativeAdrenoSubmit::PreemptSetup psetup{};
+        psetup.io = NativeAdrenoPreemptIo{&cp, cwrite, cread, cbarrier, &cp, [](void *, uint32_t, uint32_t) -> int { return 0; }};
+        psetup.pages.record[0] = 0x140000; psetup.pages.record[1] = 0x141000;
+        psetup.pages.smmu_info[0] = 0x142000; psetup.pages.smmu_info[1] = 0x143000;
+        psetup.pages.record_cpu[0] = rec0; psetup.pages.record_cpu[1] = rec1;
+        psetup.pages.smmu_cpu[0] = smmu0; psetup.pages.smmu_cpu[1] = smmu1;
+        psetup.now = cnow; psetup.clock = &cp;
+        psetup.mode = 2;
+        CHECK(p11.execbuf.setTableSwitching(2, [](void *, uint64_t) -> IOReturn { return kIOReturnSuccess; }, nullptr) == kIOReturnSuccess);
+        CHECK(p11.execbuf.setPreemption(&p11.ring, &ring1, psetup, true) == kIOReturnSuccess);
+
+        NativeAdrenoAbiBoAlloc ib11_a{4096, 12, 0};
+        NativeAdrenoAbiBoAllocReply ib11{};
+        CHECK(p11.client.allocBo(&ib11_a, &ib11) == kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ib11m{ib11.handle, 0x800000, 3, 0, 2, 0};
+        NativeAdrenoAbiBoMapReply ib11mr{};
+        CHECK(p11.client.mapBo(&ib11m, &ib11mr) == kIOReturnSuccess);
+
+        /* Surface S (3 pages at iova 0x900000) & unrelated App BO B (3 pages at iova 0x910000). */
+        const uint64_t surfBase = fixture.next_physical;
+        const uint64_t surfS = importWritable(p11, 0x41000000ULL, 12288, 0x900000);
+        const uint64_t appB  = importWritable(p11, 0x42000000ULL, 12288, 0x910000);
+        const uint64_t sPa0 = surfBase;
+        const uint64_t sPa1 = surfBase + 2ULL * 4096ULL;
+        const uint64_t sPa2 = surfBase + 4ULL * 4096ULL;
+
+        NativeAdrenoAbiQueueReply q0{}, q1{};
+        CHECK(p11.client.createQueue(&q0) == kIOReturnSuccess);
+        CHECK(p11.client.createQueue(&q1) == kIOReturnSuccess);
+
+        /* 11a: Submit App job on ring=1 writing unrelated appB (priority=2 -> low -> ring=1). */
+        NativeAdrenoAbiSubmitManifest mApp{};
+        mApp.base.queue = q1.queue; mApp.base.buffer_count = 1;
+        mApp.base.buffers[0] = {ib11.handle, 0x800000, 16};
+        mApp.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        mApp.manifest_seq = 1; mApp.access_count = 1;
+        mApp.accesses[0] = {appB, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};
+        NativeAdrenoAbiSubmitReply repApp{};
+        CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess); /* low -> ring 1 */
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mApp, sizeof(mApp), &repApp, sizeof(repApp), &ringclock) == kIOReturnSuccess);
+        CHECK(repApp.fence == 1);
+
+        /* 11b: Submit WS job on ring=0 writing scanout surface S (priority=0 -> high -> ring=0). */
+        NativeAdrenoAbiSubmitManifest mWs{};
+        mWs.base.queue = q0.queue; mWs.base.buffer_count = 1;
+        mWs.base.buffers[0] = {ib11.handle, 0x800000, 16};
+        mWs.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        mWs.manifest_seq = 2; mWs.access_count = 1;
+        mWs.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};
+        NativeAdrenoAbiSubmitReply repWs{};
+        CHECK(p11.client.setPriority(0, 0) == kIOReturnSuccess); /* high -> ring 0 */
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repWs, sizeof(repWs), &ringclock) == kIOReturnSuccess);
+        CHECK(repWs.fence == 2);
+
+        /* Query for surface S while both jobs are pending: ring=0 target=2, ring=1 target=0 (NOT blocked by appB!). */
+        NativeAdrenoSurfaceFenceInfo sfi{};
+        CHECK(p11.execbuf.surfaceFenceProgress(sPa0, sPa1, sPa2, &sfi));
+        CHECK(sfi.global_submitted == 2 && sfi.global_retired == 0);
+        CHECK(sfi.surf_target[0] == 2 && sfi.surf_target[1] == 0);
+        CHECK((sfi.flags & (1u << 0)) == 0); /* no fallback */
+        CHECK((sfi.flags & (1u << 1)) != 0 && (sfi.flags & (1u << 2)) == 0);
+
+        /* Now ring=0 completes fence 2 while ring=1 (fence 1) is STILL running:
+         * global_retired stays 0 (< 2), yet surface S has ring_done[0] >= surf_target[0] and surf_target[1]==0! */
+        fencemem[1] = 2;
+        CHECK(p11.execbuf.surfaceFenceProgress(sPa0, sPa1, sPa2, &sfi));
+        CHECK(sfi.global_retired == 0);
+        CHECK(sfi.ring_done[0] == 2 && sfi.ring_done[1] == 0);
+        CHECK(sfi.surf_target[0] == 0 && sfi.surf_target[1] == 0);
+
+        /* 11c: Cross-ring write to surfS on ring=1 (matched via last_pa too) -> must capture surf_target[1]! */
+        mApp.manifest_seq = 3;
+        mApp.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};
+        NativeAdrenoAbiSubmitReply repCross{};
+        CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mApp, sizeof(mApp), &repCross, sizeof(repCross), &ringclock) == kIOReturnSuccess);
+        CHECK(repCross.fence == 3);
+        CHECK(p11.execbuf.surfaceFenceProgress(0x99999000ULL, 0ULL, sPa2, &sfi));
+        CHECK(sfi.surf_target[1] == 3 && (sfi.flags & (1u << 2)) != 0);
+
+        /* 11d: Incomplete manifest on ring=1 -> conservative fallback matches ANY surface! */
+        fence1mem[1] = 3;
+        CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
+        NativeAdrenoAbiSubmit mInc{};
+        mInc.queue = q1.queue; mInc.buffer_count = 1;
+        mInc.buffers[0] = {ib11.handle, 0x800000, 16};
+        NativeAdrenoAbiSubmitReply repInc{};
+        CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmit, &mInc, sizeof(mInc), &repInc, sizeof(repInc), &ringclock) == kIOReturnSuccess);
+        CHECK(repInc.fence == 4);
+        CHECK(p11.execbuf.surfaceFenceProgress(0x77777000ULL, 0ULL, 0ULL, &sfi));
+        CHECK(sfi.surf_target[1] == 4 && (sfi.flags & (1u << 0)) != 0); /* fallback bit set */
+
+        fence1mem[1] = 4;
+        CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
+        NativeAdrenoAbiQueue cq0{q0.queue}, cq1{q1.queue};
+        CHECK(p11.client.closeQueue(&cq0) == kIOReturnSuccess);
+        CHECK(p11.client.closeQueue(&cq1) == kIOReturnSuccess);
+        for (uint64_t h : {ib11.handle, surfS, appB}) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p11.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+        CHECK(p11.client.close() == kIOReturnSuccess);
+    }
+
+    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d + OPT-E1 surface fence 11a..11d)\n");
     return 0;
 }

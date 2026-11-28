@@ -12,6 +12,16 @@ struct NativeAdrenoSubmitBuffer {
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
 };
+/* OPT-E1: per-surface producer fence query result for GopFramebuffer direct scanout. */
+struct NativeAdrenoSurfaceFenceInfo {
+    uint32_t global_submitted;
+    uint32_t global_retired;
+    uint32_t ring_done[2];
+    uint32_t surf_target[2];   /* highest pending fence per ring that may write surface (0 = none) */
+    uint32_t recovery_epoch;   /* increments on recover()/markPreemptDead() -> fallback to global */
+    uint32_t detail_state;     /* 0=notpub, 1=trylock_busy, 2=ok, 3=unknown */
+    uint32_t flags;            /* bit0=fallback_job, bit1=matched_r0, bit2=matched_r1, bit3=preemption_on */
+};
 /* Coherence samples (int-070): [0] submissions sampled; [1..3] the last one's first IB word through the kernel's cacheable alias,
  * through DRAM before and through DRAM after the CPU cache maintenance of every mapped BO (~0 when unreadable); [4] samples whose
  * three values differ and [5..7] the first such sample. */
@@ -101,6 +111,10 @@ private:
         uint32_t ib_bytes=0;          /* the bytes of its IBs (UINT32_MAX at most) */
         bool is_ws=false;             /* OBS-3: render-server client (stats_slot_ == 0) */
         NativeAdrenoSubmitManifest manifest{}; /* OBS-3 shadow snapshot for completion audit */
+        enum : uint8_t {JobWriteMax=16};
+        NativeAdrenoWriteTarget writes[JobWriteMax]{};
+        uint8_t write_count=0;
+        bool writes_complete=false;   /* OPT-E1: true iff all GPU writes captured in writes[] */
     };
     /* The jobs, grown on demand; a job never moves. Iterates as Job &. */
     struct JobList {
@@ -146,7 +160,7 @@ private:
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptAgingUs=250000,PreemptAgingSliceUs=2000};   /* switch watchdog 1 s; a ring-1 job unreached for 2 s */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     uint64_t low_service_us_=0,low_slice_until_=0;
-    uint32_t dead_reason_=0,rescues_=0;
+    uint32_t dead_reason_=0,rescues_=0,recovery_epoch_=0;
     uint32_t dropped_jobs_=0;   /* jobs ended without retiring: their process's address space was out of use */
     void markPreemptDead(uint32_t reason);
     NativeAdrenoRing *ringOfFence(uint32_t fence) const;
@@ -206,6 +220,10 @@ public:
     bool preemptIrq();
     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
+    /* OPT-E1: global progress plus per-ring highest pending producer fence for a scanout surface
+     * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
+     * job with !writes_complete or zero first_pa. */
+    bool surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info);
     /* Whether the CP has still to write fence on the ring that issued it: true only for a fence a job holds (or, with one ring, one
      * that ring handed out) whose ring's fence word is below it. A fence of the other ring that is still pending does not count, unlike
      * the scanout's prefix. False for everything else (a retired or unknown fence, a poisoned object), where wait() has the answer.

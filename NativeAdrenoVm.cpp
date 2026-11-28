@@ -1200,6 +1200,45 @@ void NativeAdrenoVm::obs3AuditComplete(const NativeAdrenoSubmitManifest &manifes
         native_adreno_obs3_stats[1][17]=native_adreno_obs3_stats[1][17]+(scoped_complete_bytes>>10);
     }
 }
+bool NativeAdrenoVm::collectWriteTargets(const NativeAdrenoSubmitManifest &resolved,
+    NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const
+{
+    if(out_count)*out_count=0;
+    if(!resolved.complete || !attached_ || poisoned_ || !out || !out_count)return false;
+    uint8_t count=0;
+    for(uint32_t ei=0;ei<resolved.count;++ei) {
+        const NativeAdrenoManifestEntry &entry=resolved.entries[ei];
+        if(!(entry.access&2u))continue; /* GPU WRITE only */
+        const Mapping *m=find(entry.vm_handle);
+        if(!m || !m->memory)return false;
+        const size_t sc=m->memory->spanCount();
+        const NativeAdrenoPhysicalSpan *spans=m->memory->spans();
+        if(!sc || !spans)return false;
+        const uint64_t byte_len=m->memory->bytes();
+        const uint64_t first_pa=spans[0].physical;
+        const NativeAdrenoPhysicalSpan &last_span=spans[sc-1];
+        const uint64_t last_pa=last_span.bytes>=4096?last_span.physical+last_span.bytes-4096:last_span.physical;
+        uint64_t mid_pa=first_pa;
+        const uint64_t mid_off=(byte_len/2)&~4095ull;
+        uint64_t acc=0;
+        for(size_t si=0;si<sc;++si) {
+            if(mid_off>=acc && mid_off<acc+spans[si].bytes) {
+                mid_pa=spans[si].physical+(mid_off-acc);
+                break;
+            }
+            acc+=spans[si].bytes;
+        }
+        bool dup=false;
+        for(uint8_t k=0;k<count;++k) {
+            if(out[k].first_pa==first_pa && out[k].mid_pa==mid_pa && out[k].last_pa==last_pa) {dup=true;break;}
+        }
+        if(dup)continue;
+        if(count>=max_out)return false;
+        out[count++]={first_pa,mid_pa,last_pa,byte_len};
+    }
+    *out_count=count;
+    return true;
+}
 IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const
 {
     if(!cached || !dram)return kIOReturnBadArgument;

@@ -1448,6 +1448,20 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
 {
     return native_adreno_fences_detail(submitted,retired,nullptr);
 }
+/* OPT-E1: non-blocking per-surface producer fence query for GopFramebuffer direct scanout. */
+extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info)
+{
+    if(info)*info={};
+    if(!g.published || !g.submit || !info)return false;
+    if(!IOLockTryLock(g.lock)) {
+        info->detail_state=1;
+        return false;
+    }
+    const bool known=g.submit->surfaceFenceProgress(first_pa,mid_pa,last_pa,info);
+    info->detail_state=known?2u:3u;
+    IOLockUnlock(g.lock);
+    return known;
+}
 /* Publishes the service once. Everything passed in must outlive the system (the board probe keeps them in statics) and
  * the VM, submit object and ring must already be attached to the live GPU context. The core must not be open. */
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,

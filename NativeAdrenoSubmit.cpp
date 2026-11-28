@@ -468,6 +468,37 @@ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uin
     if(rings){rings[0]=done[0];rings[1]=done[1];}
     *submitted=issued;*retired=prefix;return true;
 }
+bool NativeAdrenoSubmit::surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info)
+{
+    if(!info)return false;
+    *info={};
+    if(!fenceProgress(&info->global_submitted,&info->global_retired,info->ring_done))return false;
+    info->recovery_epoch=recovery_epoch_;
+    if(preemption())info->flags|=(1u<<3);
+    for(const auto &job:jobs_) {
+        if(!job.active || job.ring>=2)continue;
+        if((int32_t)(job.fence-info->ring_done[job.ring])<=0)continue;
+        bool match=false;
+        if(!job.writes_complete || !first_pa) {
+            match=true;
+            info->flags|=(1u<<0);
+        } else {
+            for(uint8_t k=0;k<job.write_count;++k) {
+                const NativeAdrenoWriteTarget &w=job.writes[k];
+                if(w.first_pa==first_pa || (mid_pa && w.mid_pa==mid_pa) || (last_pa && w.last_pa==last_pa)) {
+                    match=true;
+                    break;
+                }
+            }
+        }
+        if(match) {
+            info->flags|=(job.ring==0?(1u<<1):(1u<<2));
+            uint32_t &t=info->surf_target[job.ring];
+            if(!t || (int32_t)(job.fence-t)>0)t=job.fence;
+        }
+    }
+    return true;
+}
 bool NativeAdrenoSubmit::fencePending(uint32_t fence)
 {
     if(!attached_ || poisoned_ || !fence)return false;
@@ -773,6 +804,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
     job->is_ws=is_ws;
+    job->write_count=0;
+    job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
     job->manifest=pending_manifest_;pending_manifest_={};
     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
@@ -1246,9 +1279,10 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
         ++out->replayed;
     }
     ++stats_.restarts;
+    ++recovery_epoch_;
     return kIOReturnSuccess;
 }
 
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
-    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;}
+    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;}
 }

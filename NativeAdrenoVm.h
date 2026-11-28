@@ -90,6 +90,13 @@ struct NativeAdrenoSubmitManifest {
     uint64_t seq;
     NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestAccesses];
 };
+/* OPT-E1: physical page identity of a GPU-written mapping captured at submit time. */
+struct NativeAdrenoWriteTarget {
+    uint64_t first_pa;
+    uint64_t mid_pa;
+    uint64_t last_pa;
+    uint64_t byte_len;
+};
 class NativeAdrenoVm final {
     enum : uint8_t { AliasSelf = 1, AliasOwned = 2 };
     struct AliasEdge { uint32_t a, b; }; /* symmetric live imported alias pair (a < b, mappings_[] indices) */
@@ -226,6 +233,11 @@ public:
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
                          int32_t owner_pid,bool is_ws);
     void obs3AuditComplete(const NativeAdrenoSubmitManifest &manifest,bool is_ws);
+    /* OPT-E1: collect physical page signatures for all GPU-written BOs in a resolved manifest.
+     * Returns false on incomplete manifest, unresolved handle, or overflow (>max_out) so the
+     * caller conservatively falls back to global fence synchronization for this job. */
+    bool collectWriteTargets(const NativeAdrenoSubmitManifest &resolved,
+                             NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const;
     /* Diagnostic, never a proof of coherence: the 32-bit word at a mapped GPU address as the kernel's cacheable alias reads it
      * and, when the board installed native_adreno_dram_read32, as DRAM reads it through an uncached mapping (else ~0). */
     IOReturn sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const;
