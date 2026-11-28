@@ -529,7 +529,34 @@ int main()
         for (const auto &ev : gPhysLog) off_comp_bytes += ev.bytes;
         CHECK(off_comp_bytes == 147456);
 
-        for (uint64_t h : {ib3.handle, sA, sB, sC, sD, sE}) {
+        /* 9e. Early freeBo()/unmap() of a GPU-written imported BO before retireCompleted() under gpu-maint-scoped=1:
+         *     unmap() runs full acquireDeviceWrites on sB (32 KiB) and removes it from care_[],
+         *     then retireCompleted() safely skips unmapped sB while still acquiring remaining live sD + aliased sE (12 KiB). */
+        native_adreno_maint_all = 0;
+        native_adreno_maint_scoped = 1;
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p3.client.dispatch(NativeAdrenoMethodSubmitManifest, &sman, sizeof(sman), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        /* Free/unmap sB BEFORE the job retires! */
+        gPhysLog.clear();
+        {
+            NativeAdrenoAbiBoFree frB{sB};
+            CHECK(p3.client.freeBo(&frB) == kIOReturnSuccess);
+        }
+        /* NativeAdrenoVm::unmap() must have performed full 32 KiB acquireDeviceWrites on sB. */
+        CHECK(sumPages(gPhysLog, physB, 0, 8, NativeAdrenoCleanInvalidate, &wrong_op) == 32768 && wrong_op == 0);
+        /* Now retire the in-flight job: must NOT crash/deref freed sB, and must still acquire sD (8 KiB) + aliased sE (4 KiB) = 12 KiB! */
+        gPhysLog.clear();
+        fencemem[1] = rep.fence;
+        CHECK(p3.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(sumPages(gPhysLog, physB, 0, 8, NativeAdrenoCleanInvalidate, &wrong_op) == 0 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physD, 0, 1, NativeAdrenoCleanInvalidate, &wrong_op) == 4096 && wrong_op == 0);
+        CHECK(sumPages(gPhysLog, physE, 0, 1, NativeAdrenoCleanInvalidate, &wrong_op) == 8192 && wrong_op == 0);
+        uint64_t early_comp_bytes = 0;
+        for (const auto &ev : gPhysLog) early_comp_bytes += ev.bytes;
+        CHECK(early_comp_bytes == 12288);
+        native_adreno_maint_scoped = 0;
+
+        for (uint64_t h : {ib3.handle, sA, sC, sD, sE}) {
             NativeAdrenoAbiBoFree fr{h};
             CHECK(p3.client.freeBo(&fr) == kIOReturnSuccess);
         }
