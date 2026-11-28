@@ -99,6 +99,8 @@ private:
         uint8_t replays=0;            /* how many GPU restarts replayed it */
         uint64_t replay_us=0;         /* when it was last given to the ring again (0: never) */
         uint32_t ib_bytes=0;          /* the bytes of its IBs (UINT32_MAX at most) */
+        bool is_ws=false;             /* OBS-3: render-server client (stats_slot_ == 0) */
+        NativeAdrenoSubmitManifest manifest{}; /* OBS-3 shadow snapshot for completion audit */
     };
     /* The jobs, grown on demand; a job never moves. Iterates as Job &. */
     struct JobList {
@@ -134,6 +136,8 @@ private:
     PreemptSetup preempt_setup_{};
     int32_t next_priority_=-1;    /* the Metal GPU priority of the next submission (-1: not given, the middle ring) */
     int32_t next_role_=0;         /* the GPU role of the task submitting next (only logged) */
+    bool next_is_ws_=false;       /* OBS-3: true for render-server client */
+    NativeAdrenoSubmitManifest pending_manifest_{}; /* off-stack scratch for obs3AuditSubmit */
     bool last_stranded_=false;
     uint32_t recovery_info_[4]={};   /* the last recovery: the hung job's ring (9: none), each ring's newest fence, the ring the CP ran */
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
@@ -235,8 +239,9 @@ public:
         uint32_t *fence);
     /* The same for the buffers of one process's VM (null: the default VM); with table switching on, the GPU runs the job on that
      * VM's table. The clock is for the CPU switch's wait for the GPU to go idle. */
+    void nextIsCompositor(bool ws) {next_is_ws_=ws;}
     IOReturn submit(NativeAdrenoVm *,const NativeAdrenoSubmitBuffer *,size_t,uint64_t queue,uint32_t *fence,
-        const NativeAdrenoRingClock *);
+        const NativeAdrenoRingClock *,const NativeAdrenoSubmitManifest *manifest=nullptr);
     /* Turns on table switching (mode 1 or 2, see table_mode_); write installs a TTBR0 from the CPU (used by mode 1 and to leave a
      * table that is about to be freed). Only with no job outstanding. */
     IOReturn setTableSwitching(unsigned mode,IOReturn (*write)(void *,uint64_t),void *cookie);

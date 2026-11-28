@@ -31,6 +31,8 @@ enum {
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodSetPriority = 17,
     NativeAdrenoMethodNote = 18,
+    NativeAdrenoMethodSubmitManifest = 19,
+    NativeAdrenoAbiMaxManifestAccesses = 60,
     NativeAdrenoAbiMetadataBytes = 64
 };
 struct NativeAdrenoAbiParams {
@@ -43,7 +45,8 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsOwnedCoherent = 2, /* BOs are cacheable for the CPU and mapped write-back inner-shareable for the GPU (IO coherence): map them with the default cache mode, not write-combined */
-    NativeAdrenoParamsMemoryPressure = 4   /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsMemoryPressure = 4,  /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsSubmitManifest = 8   /* Method 19 (NativeAdrenoAbiSubmitManifest) accepted for OBS-3 / OPT-A1 */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -162,6 +165,28 @@ struct NativeAdrenoAbiDeviceInfo {
     uint32_t flags;
     uint32_t reserved;            /* zero */
 };
+enum {
+    NativeAdrenoManifestFlagHasManifest   = 1u << 0,
+    NativeAdrenoManifestFlagComplete      = 1u << 1,
+    NativeAdrenoManifestFlagKnownMask     = 0x0000ff03u,
+    NativeAdrenoManifestReasonShift       = 8,
+    NativeAdrenoManifestReasonMask        = 0xffu,
+    NativeAdrenoAccessFlagRead            = 1u << 30,
+    NativeAdrenoAccessFlagWrite           = 1u << 31,
+    NativeAdrenoAccessPageCountMask       = 0x3fffffffu
+};
+struct NativeAdrenoAbiSubmitAccess {
+    uint64_t handle;          /* client BO handle from BoImport / BoAlloc */
+    uint32_t offset_pages;    /* 4 KiB page offset into BO */
+    uint32_t pages_and_flags; /* bits [29:0] page_count (>0), bit 30 READ, bit 31 WRITE */
+};
+struct NativeAdrenoAbiSubmitManifest {
+    struct NativeAdrenoAbiSubmit       base;            /* 3,104 B (exact prefix) */
+    uint32_t                           manifest_flags;  /* bit0 HAS, bit1 COMPLETE, bits[15:8] reasons */
+    uint32_t                           access_count;    /* 0..NativeAdrenoAbiMaxManifestAccesses */
+    uint64_t                           manifest_seq;    /* monotonic per-client sequence */
+    struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses]; /* 60 * 16 = 960 B */
+};
 #if defined(__cplusplus)
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
@@ -179,5 +204,7 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 16, "ABI manifest access layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080, "ABI submit manifest layout");
 #endif
 #endif

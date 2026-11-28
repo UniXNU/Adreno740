@@ -522,6 +522,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
     }
     if(status)return poison();
     if(vm->acquireImported())return poison();
+    vm->obs3AuditComplete(job.manifest,job.is_ws);
     {
         uint64_t start=0,end=0;
         NativeAdrenoRing *r=ringOfFence(job.fence);
@@ -566,8 +567,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     return submit(nullptr,buffers,count,queue,fence,nullptr);
 }
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
-    uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock)
+    uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock,const NativeAdrenoSubmitManifest *manifest)
 {
+    const bool is_ws=next_is_ws_;next_is_ws_=false;
     if(!fence)return kIOReturnBadArgument;*fence=0;
     if(!vm)vm=vm_;
     NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
@@ -694,6 +696,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     const bool sample=!(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
     IOReturn status=vm_->publishMapped();
+    if(!status)vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
     if(!status && sample) {
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
@@ -746,6 +749,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         if(!value)fence_issued_=base;
         /* A poisoned ring may already have consumed the WPTR write, so the
          * referenced buffers cannot be retired here. */
+        pending_manifest_={};
         if(target->poisoned()) {
             *job=Job{};++stats_.poisoned_jobs;
             for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
@@ -768,6 +772,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     if(clock && clock->now_us) {clock_now_=clock->now_us;clock_cookie_=clock->cookie;}
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
+    job->is_ws=is_ws;
+    job->manifest=pending_manifest_;pending_manifest_={};
     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
     ++stats_.submissions;

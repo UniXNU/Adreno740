@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_VM_H
 #define NATIVE_ADRENO_VM_H
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoSmmuMemory.h"
 #include "ArmSmmu4KStreams.h"
 #include "NativeAdrenoHandleIndex.h"
@@ -63,6 +64,28 @@ extern "C" volatile uint32_t native_adreno_sync_audit[6];
  * and the driver's own synchronized buffers are cleaned and invalidated at every map, unmap and submission like memory nobody
  * declared. */
 extern "C" volatile uint32_t native_adreno_maint_all;
+/* OBS-3 shadow submit manifest (count-only; zero cache-maintenance lines skipped in M3).
+ * [0] = all processes, [1] = render server (WindowServer, stats_slot_ == 0).
+ * Slots: 0 total, 1 with_manifest, 2 complete, 3 no_man, 4 unbound, 5 dgc, 6 heap,
+ *        7 unres, 8 trunc, 9 alias_uncertain, 10 chunk_split, 11 inv_handle,
+ *        12 actual_sub_kib, 13 scoped_sub_kib, 14 scoped_wholebo_kib, 15 scoped_ro_clean_kib,
+ *        16 actual_comp_kib, 17 scoped_comp_kib, 18 alias_merged,
+ *        19 max_accesses_seen, 20 max_care_impw_seen, 21 ws_pid. */
+extern "C" volatile uint64_t native_adreno_obs3_stats[2][24];
+struct NativeAdrenoManifestEntry {
+    uint64_t vm_handle;
+    uint32_t offset_pages;
+    uint32_t page_count;
+    uint8_t  access; /* bit0 READ, bit1 WRITE */
+};
+struct NativeAdrenoSubmitManifest {
+    bool     has_manifest;
+    bool     complete;
+    uint32_t reasons; /* bits 0..7 wire reasons, bit 8 kernel_invalid_handle */
+    uint32_t count;
+    uint64_t seq;
+    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestAccesses];
+};
 class NativeAdrenoVm final {
     struct Mapping {
         NativeAdrenoMemory *memory=nullptr;
@@ -177,6 +200,10 @@ public:
      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
     IOReturn acquireImported();
+    /* OBS-3 count-only shadow audit alongside unchanged publishMapped() / acquireImported(). */
+    void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
+                         int32_t owner_pid,bool is_ws);
+    void obs3AuditComplete(const NativeAdrenoSubmitManifest &manifest,bool is_ws);
     /* Diagnostic, never a proof of coherence: the 32-bit word at a mapped GPU address as the kernel's cacheable alias reads it
      * and, when the board installed native_adreno_dram_read32, as DRAM reads it through an uncached mapping (else ~0). */
     IOReturn sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const;
