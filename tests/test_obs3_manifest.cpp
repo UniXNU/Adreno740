@@ -128,14 +128,14 @@ static void resetObs3Stats()
             native_adreno_obs3_stats[s][i] = 0;
 }
 
-static void initPath(Path &p, unsigned stats_slot)
+static void initPathSized(Path &p, unsigned stats_slot, size_t arena_bytes, size_t max_tables)
 {
     smmuReset();
     cp = CpPeer{};
     clock_us = 1000;
     std::memset(ringmem, 0, sizeof(ringmem));
     std::memset(fencemem, 0, sizeof(fencemem));
-    CHECK(NativeAdrenoPrepareSmmuMemory(&p.tables, 32, 40, 0x800000, 0x200000, 0, 512,
+    CHECK(NativeAdrenoPrepareSmmuMemory(&p.tables, 32, 40, 0x800000, arena_bytes, 0, max_tables,
                                         &p.arena, &p.state, &p.visibility) == kIOReturnSuccess);
     context = (ArmSmmu4KContextConfig){
         .lower = &p.arena.config, .lower_tables = &p.state.tables,
@@ -161,6 +161,7 @@ static void initPath(Path &p, unsigned stats_slot)
     p.client.setStatsSlot(stats_slot);
     CHECK(p.client.open(NativeAdrenoAbiVersion, &p.vm, &p.execbuf, &p.ring, 32, 40) == kIOReturnSuccess);
 }
+static void initPath(Path &p, unsigned stats_slot) { initPathSized(p, stats_slot, 0x200000, 512); }
 
 static uint64_t importWritable(Path &p, uint64_t addr, uint64_t bytes, uint64_t iova)
 {
@@ -563,6 +564,238 @@ int main()
         CHECK(p3.client.close() == kIOReturnSuccess);
     }
 
-    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped RO-clean/RW-civac/skip/alias/owned-preserve/incomplete-fallback/maint-all-override/scoped-off)\n");
+    /* 10. Zero-cap physical-alias tracker (NativeAdrenoPhysPageIndex + AliasEdge): Tests 10a..10d. */
+    {
+        auto sumPages10 = [](const std::vector<MaintEvent> &log, uint64_t phys_base, unsigned first_p,
+                             unsigned end_p, NativeAdrenoCacheOperation expected_op, unsigned *wrong_op) {
+            uint64_t total = 0;
+            for (const auto &ev : log) {
+                for (unsigned p_idx = first_p; p_idx < end_p; ++p_idx) {
+                    const uint64_t pa = phys_base + (uint64_t)p_idx * 8192ULL;
+                    if (ev.addr <= pa && pa + 4096ULL <= ev.addr + ev.bytes) {
+                        if (ev.op == expected_op) total += 4096ULL;
+                        else ++(*wrong_op);
+                    }
+                }
+            }
+            return total;
+        };
+
+        /* 10a. 70 ImportWritten BOs x 16 fragmented spans (1,120+ spans > old 64/512 caps),
+         *      manifest references 4 -> complete==true, inc_alias==0, exact scoped submit/complete bytes. */
+        resetObs3Stats();
+        native_adreno_maint_all = 0;
+        native_adreno_maint_scoped = 1;
+        Path p10;
+        initPathSized(p10, 0 /* WS */, 0x800000 /* 8 MiB */, 2048);
+
+        NativeAdrenoAbiBoAllocReply ib10{};
+        CHECK(p10.client.allocBo(&ib_alloc, &ib10) == kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ib10_map{ib10.handle, 0x800000, 3, 0, 2, 0};
+        NativeAdrenoAbiBoMapReply ib10_mapped{};
+        CHECK(p10.client.mapBo(&ib10_map, &ib10_mapped) == kIOReturnSuccess);
+
+        std::vector<uint64_t> bo70;
+        std::vector<uint64_t> phys70;
+        bo70.reserve(70);
+        phys70.reserve(70);
+        for (uint32_t i = 0; i < 70; ++i) {
+            phys70.push_back(fixture.next_physical);
+            bo70.push_back(importWritable(p10, 0x20000000ULL + (uint64_t)i * 0x20000ULL,
+                                          65536ULL /* 16 fragmented 4K spans */,
+                                          0x810000ULL + (uint64_t)i * 0x10000ULL));
+        }
+
+        NativeAdrenoAbiSubmitManifest m10{};
+        m10.base.buffer_count = 1;
+        m10.base.buffers[0] = {ib10.handle, 0x800000, 256};
+        m10.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        m10.access_count = 4;
+        m10.accesses[0] = {bo70[3],  0, makePagesFlags(2, NativeAdrenoAccessFlagRead)};                               /* 8 KiB RO */
+        m10.accesses[1] = {bo70[17], 4, makePagesFlags(2, NativeAdrenoAccessFlagRead)};                               /* 8 KiB RO */
+        m10.accesses[2] = {bo70[42], 2, makePagesFlags(3, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)}; /* 12 KiB RW */
+        m10.accesses[3] = {bo70[69], 8, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};                              /* 12 KiB W */
+
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[1][2] == 1); /* complete==true */
+        CHECK(native_adreno_obs3_stats[0][9] == 0 && native_adreno_obs3_stats[1][9] == 0); /* inc_alias==0 */
+        CHECK(native_adreno_obs3_stats[1][12] == 4480); /* 70*64 KiB imported care_[] */
+        CHECK(native_adreno_obs3_stats[1][13] == 40);   /* 8+8+12+12 KiB scoped imported */
+        CHECK(native_adreno_obs3_stats[1][15] == 16);   /* 16 KiB RO clean */
+        CHECK(native_adreno_obs3_stats[1][22] == 66);   /* 66 unmatched BOs skipped */
+        uint64_t sub10a_phys = 0;
+        for (const auto &ev : gPhysLog) sub10a_phys += ev.bytes;
+        CHECK(sub10a_phys == 40960ULL); /* 40 KiB exact imported maintenance */
+
+        gPhysLog.clear(); gOwnedLog.clear();
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+        uint64_t comp10a = 0;
+        for (const auto &ev : gPhysLog) comp10a += ev.bytes;
+        CHECK(comp10a == 24576ULL); /* 12 + 12 KiB GPU-written only */
+        CHECK(native_adreno_obs3_stats[1][23] == 68); /* 66 unmatched + 2 RO skipped */
+
+        for (uint64_t h : bo70) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+
+        /* 10b. 2-way -> 3-way -> unmap first (kSlotUnknown) -> unmap second -> map 4th (rediscovery!) -> unmap all. */
+        resetObs3Stats();
+        const uint64_t physAlias = fixture.next_physical;
+        const uint64_t b1 = importWritable(p10, 0x30000000ULL, 16384, 0x900000);
+        fixture.next_physical = physAlias;
+        const uint64_t b2 = importWritable(p10, 0x30010000ULL, 16384, 0x910000);
+
+        /* Step 1: 2-way (b1, b2) */
+        m10.access_count = 1;
+        m10.accesses[0] = {b1, 0, makePagesFlags(2, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][18] >= 1);
+        uint64_t b10b_bytes = 0;
+        for (const auto &ev : gPhysLog) b10b_bytes += ev.bytes;
+        CHECK(b10b_bytes == 16384ULL); /* b1[0..2] (8K) + aliased b2[0..2] (8K) */
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* Step 2: 3-way (b1, b2, b3) */
+        fixture.next_physical = physAlias;
+        const uint64_t b3 = importWritable(p10, 0x30020000ULL, 16384, 0x920000);
+        m10.accesses[0] = {b1, 0, makePagesFlags(1, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        gPhysLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        b10b_bytes = 0;
+        for (const auto &ev : gPhysLog) b10b_bytes += ev.bytes;
+        CHECK(b10b_bytes == 12288ULL); /* b1[0] + b2[0] + b3[0] = 12 KiB */
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* Step 3: unmap b1 (sets owner_slot = kSlotUnknown, count = 2); b2 <-> b3 edge MUST remain live! */
+        { NativeAdrenoAbiBoFree fr{b1}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+        m10.accesses[0] = {b2, 1, makePagesFlags(1, NativeAdrenoAccessFlagWrite)};
+        gPhysLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        b10b_bytes = 0;
+        for (const auto &ev : gPhysLog) b10b_bytes += ev.bytes;
+        CHECK(b10b_bytes == 8192ULL); /* b2[1] + b3[1] = 8 KiB */
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* Step 4: unmap b2 (count drops 2 -> 1, owner_slot stays kSlotUnknown), then map b4 -> MUST rediscover b3! */
+        { NativeAdrenoAbiBoFree fr{b2}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+        fixture.next_physical = physAlias;
+        const uint64_t b4 = importWritable(p10, 0x30030000ULL, 16384, 0x930000);
+        m10.accesses[0] = {b4, 2, makePagesFlags(2, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        gPhysLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        unsigned wrong10 = 0;
+        CHECK(sumPages10(gPhysLog, physAlias, 2, 4, NativeAdrenoCleanInvalidate, &wrong10) == 16384ULL && wrong10 == 0);
+        fencemem[1] = rep.fence;
+        gPhysLog.clear();
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(sumPages10(gPhysLog, physAlias, 2, 4, NativeAdrenoCleanInvalidate, &wrong10) == 16384ULL && wrong10 == 0);
+
+        /* Step 5: unmap b3 & b4 -> clean empty teardown (imported_count_ == 0) */
+        { NativeAdrenoAbiBoFree fr{b3}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+        { NativeAdrenoAbiBoFree fr{b4}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+
+        /* 10c. Large fragmented aliased pair (72 x 72 = 5,184 > 4096): exact subrange via alias_scratch_ binary search! */
+        resetObs3Stats();
+        const uint64_t physBig = fixture.next_physical;
+        const uint64_t bigA = importWritable(p10, 0x31000000ULL, 72ULL * 4096ULL, 0x980000);
+        fixture.next_physical = physBig + 60ULL * 8192ULL; /* bigB[0..12) aliases bigA[60..72) */
+        const uint64_t bigB = importWritable(p10, 0x32000000ULL, 72ULL * 4096ULL, 0xA00000);
+        m10.access_count = 1;
+        m10.accesses[0] = {bigA, 62, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        gPhysLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][9] == 0);
+        CHECK(native_adreno_obs3_stats[0][18] >= 4);
+        /* Exact subrange: bigA[62..66] (16K) + bigB[2..6] (16K) = 32 KiB; zero maintenance on non-overlapping bigB pages! */
+        uint64_t sub10c = 0;
+        for (const auto &ev : gPhysLog) sub10c += ev.bytes;
+        CHECK(sub10c == 32768ULL);
+        wrong10 = 0;
+        CHECK(sumPages10(gPhysLog, physBig, 62, 66, NativeAdrenoCleanInvalidate, &wrong10) == 32768ULL && wrong10 == 0);
+        CHECK(sumPages10(gPhysLog, physBig, 60, 62, NativeAdrenoCleanInvalidate, &wrong10) == 0 && wrong10 == 0);
+        CHECK(sumPages10(gPhysLog, physBig, 66, 72, NativeAdrenoCleanInvalidate, &wrong10) == 0 && wrong10 == 0);
+        fencemem[1] = rep.fence;
+        gPhysLog.clear();
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+        uint64_t comp10c = 0;
+        for (const auto &ev : gPhysLog) comp10c += ev.bytes;
+        CHECK(comp10c == 32768ULL);
+        { NativeAdrenoAbiBoFree fr{bigA}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+        { NativeAdrenoAbiBoFree fr{bigB}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+
+        /* 10d. Self-aliased BO widens safely to whole-BO; 255-way page saturation degrades to alias_uncertain
+         *      without failing map(), and recovers cleanly once imported_count_ drops to 0. */
+        resetObs3Stats();
+        fixture.self_alias_imports = true;
+        const uint64_t selfBo = importWritable(p10, 0x33000000ULL, 16384, 0xB00000);
+        fixture.self_alias_imports = false;
+        m10.access_count = 1;
+        m10.accesses[0] = {selfBo, 0, makePagesFlags(1, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        gPhysLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][9] == 0);
+        uint64_t subSelf = 0;
+        for (const auto &ev : gPhysLog) subSelf += ev.bytes;
+        CHECK(subSelf == 16384ULL); /* widened from 4 KiB to full 16 KiB! */
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+        { NativeAdrenoAbiBoFree fr{selfBo}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
+
+        /* Trigger genuine refcount saturation (255 imported BOs sharing one 4 KiB page): map() MUST NOT fail! */
+        resetObs3Stats();
+        const uint64_t physSat = fixture.next_physical;
+        std::vector<uint64_t> satBos;
+        satBos.reserve(255);
+        for (uint32_t i = 0; i < 255; ++i) {
+            fixture.next_physical = physSat;
+            satBos.push_back(importWritable(p10, 0x34000000ULL + (uint64_t)i * 0x1000ULL,
+                                            4096ULL, 0xC00000ULL + (uint64_t)i * 0x1000ULL));
+        }
+        m10.access_count = 1;
+        m10.accesses[0] = {satBos[0], 0, makePagesFlags(1, NativeAdrenoAccessFlagRead)};
+        gPhysLog.clear(); gOwnedLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][2] == 0); /* degraded -> incomplete */
+        CHECK(native_adreno_obs3_stats[0][9] == 1); /* alias_uncertain */
+        uint64_t subSat = 0;
+        for (const auto &ev : gPhysLog) subSat += ev.bytes;
+        CHECK(subSat == 255ULL * 4096ULL); /* safe whole-table fallback! */
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        for (uint64_t h : satBos) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+        /* Recovery check: after imported_count_==0 reset, next clean import submits with complete==true! */
+        resetObs3Stats();
+        const uint64_t cleanBo = importWritable(p10, 0x35000000ULL, 16384, 0xE00000);
+        m10.access_count = 1;
+        m10.accesses[0] = {cleanBo, 0, makePagesFlags(2, NativeAdrenoAccessFlagRead)};
+        gPhysLog.clear();
+        CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][9] == 0);
+        uint64_t subClean = 0;
+        for (const auto &ev : gPhysLog) subClean += ev.bytes;
+        CHECK(subClean == 8192ULL);
+        fencemem[1] = rep.fence;
+        CHECK(p10.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        native_adreno_maint_scoped = 0;
+        for (uint64_t h : {ib10.handle, cleanBo}) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+        CHECK(p10.client.close() == kIOReturnSuccess);
+    }
+
+    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d)\n");
     return 0;
 }

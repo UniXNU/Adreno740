@@ -5,6 +5,7 @@
 #include "NativeAdrenoSmmuMemory.h"
 #include "ArmSmmu4KStreams.h"
 #include "NativeAdrenoHandleIndex.h"
+#include "NativeAdrenoPhysPageIndex.h"
 struct NativeAdrenoVmRegion {
     NativeAdrenoTablePages *tables;
     ArmSmmu4KLiveArena *arena;
@@ -90,6 +91,8 @@ struct NativeAdrenoSubmitManifest {
     NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestAccesses];
 };
 class NativeAdrenoVm final {
+    enum : uint8_t { AliasSelf = 1, AliasOwned = 2 };
+    struct AliasEdge { uint32_t a, b; }; /* symmetric live imported alias pair (a < b, mappings_[] indices) */
     struct Mapping {
         NativeAdrenoMemory *memory=nullptr;
         uint64_t handle=0,iova=0;
@@ -97,6 +100,9 @@ class NativeAdrenoVm final {
         unsigned permissions=0,writeback=0,shareability=0,jobs=0,upper=0;
         uint32_t care=UINT32_MAX;   /* its place in care_ (UINT32_MAX: not there) */
         uint8_t kind=0,work=0;      /* NativeAdrenoMappingKind, and the Work bits it was counted with */
+        uint8_t alias_flags=0;      /* AliasSelf | AliasOwned */
+        uint32_t alias_peers=0;     /* incident count in alias_edges_ */
+        uint64_t phys_min=0,phys_max=0; /* [min physical, max physical+bytes) of mapped spans */
     };
     /* What the passes owe a mapping in the current mode: cleaning before a submission, invalidating after a completion, a look at
      * its pages' write-combined attribute; and how the counters took it (coherent at a submission, and at a completion). */
@@ -117,6 +123,15 @@ class NativeAdrenoVm final {
     void delist(Mapping *);
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex index_;   /* live handle -> its mappings_ slot */
+    NativeAdrenoPhysPageIndex phys_index_; /* lazy 4 KiB pfn4 -> owner/refcount for live imported mappings */
+    AliasEdge *alias_edges_=nullptr;
+    size_t alias_edges_count_=0,alias_edges_capacity_=0;
+    uint32_t imported_count_=0,imported_aliases_owned_=0;
+    bool alias_degraded_=false;
+    bool addAliasEdge(uint32_t s1,uint32_t s2);
+    void removeAliasEdgesFor(uint32_t slot);
+    void trackImportedMap(Mapping *record,uint32_t my_slot);
+    void trackImportedUnmap(Mapping *record,uint32_t my_slot);
     size_t free_hint_=0;   /* no free mappings_ slot below it */
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
     size_t class_spans_[16]{};   /* mapped spans per alias class, so a map counts the other classes without a walk */

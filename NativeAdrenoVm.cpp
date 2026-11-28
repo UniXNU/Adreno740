@@ -195,6 +195,10 @@ void NativeAdrenoVm::freeTables()
     if(order_)IODeleteData(order_,uint32_t,mapping_capacity_);
     if(care_)IODeleteData(care_,uint32_t,mapping_capacity_);
     index_.release();
+    phys_index_.release();
+    if(alias_edges_)IODeleteData(alias_edges_,AliasEdge,alias_edges_capacity_);
+    alias_edges_=nullptr;alias_edges_count_=0;alias_edges_capacity_=0;
+    imported_count_=0;imported_aliases_owned_=0;alias_degraded_=false;
     changes_=nullptr;alias_scratch_=nullptr;mappings_=nullptr;order_=nullptr;care_=nullptr;capacity_=mapping_capacity_=0;care_count_=0;
 }
 bool NativeAdrenoVm::growScratch(size_t needed)
@@ -407,10 +411,16 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     /* Every span in one table transaction (the scratch was grown to them). */
     const size_t spans=record->spans;
     ArmSmmu4KRange *changes=changes_;
+    uint64_t phys_min=UINT64_MAX,phys_max=0;
     for(size_t i=0;i<spans;++i) {
         const auto &span=memory->spans()[i];
         changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
+        if(span.physical<phys_min)phys_min=span.physical;
+        const uint64_t end=span.physical+span.bytes;
+        if(end>phys_max)phys_max=end;
     }
+    record->phys_min=spans?phys_min:0;
+    record->phys_max=phys_max;
     /* preflight cleared the pages of conflicting aliases with every range of both regions (exclusive, or checked against the other
      * classes' ranges there), so the table transaction does not check them against the existing ranges a second time: that pass
      * sorted every other-class range on each import map (i35abaf83: imports not exclusive 1679 maps, 3.56 ms each, 79% of all map
@@ -430,7 +440,10 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     clock.lap(0,3);
     insert(record);record->mapped_spans=spans;result_.completed_spans=spans;
     enlist(record);
-    if(memory->imported())import_spans_[cls]+=spans;
+    if(memory->imported()) {
+        import_spans_[cls]+=spans;
+        trackImportedMap(record,(uint32_t)(record-mappings_));
+    }
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
         const unsigned kind=!memory->imported()?0:exclusive?1:2;
@@ -486,7 +499,10 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
     clock.lap(1,5);clock.done(1,record->memory->bytes());
-    if(record->memory->imported())import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
+    if(record->memory->imported()) {
+        import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
+        trackImportedUnmap(record,(uint32_t)(record-mappings_));
+    }
     {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
         native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
@@ -724,6 +740,172 @@ IOReturn NativeAdrenoVm::acquireImportedScoped(const NativeAdrenoSubmitManifest 
     return kIOReturnSuccess;
 }
 
+/* In-place heapsort of span indices into caller-owned scratch by (physical, bytes).
+ * Returns true if any two spans overlap physically (self-alias). */
+static bool sortSpansByPhysical(const NativeAdrenoPhysicalSpan *spans,uint32_t *order,size_t count)
+{
+    for(size_t i=0;i<count;++i)order[i]=(uint32_t)i;
+    auto less=[&](uint32_t a,uint32_t b) {
+        return spans[a].physical<spans[b].physical ||
+            (spans[a].physical==spans[b].physical && spans[a].bytes<spans[b].bytes);
+    };
+    auto sift=[&](size_t root,size_t n) {
+        while(root<n/2) {
+            size_t child=root*2+1;
+            if(child+1<n && less(order[child],order[child+1]))++child;
+            if(!less(order[root],order[child]))break;
+            uint32_t t=order[root];order[root]=order[child];order[child]=t;root=child;
+        }
+    };
+    for(size_t i=count/2;i-->0;)sift(i,count);
+    for(size_t n=count;n>1;) {
+        --n;
+        uint32_t t=order[0];order[0]=order[n];order[n]=t;
+        sift(0,n);
+    }
+    bool self_overlap=false;
+    for(size_t i=1;i<count;++i) {
+        const auto &prev=spans[order[i-1]];
+        const auto &curr=spans[order[i]];
+        if(prev.physical+prev.bytes>curr.physical) {self_overlap=true;break;}
+    }
+    return self_overlap;
+}
+bool NativeAdrenoVm::addAliasEdge(uint32_t s1,uint32_t s2)
+{
+    if(s1==s2) {
+        if(s1<mapping_capacity_)mappings_[s1].alias_flags|=AliasSelf;
+        return true;
+    }
+    const uint32_t a=s1<s2?s1:s2;
+    const uint32_t b=s1<s2?s2:s1;
+    for(size_t i=0;i<alias_edges_count_;++i) {
+        if(alias_edges_[i].a==a && alias_edges_[i].b==b)return true;
+    }
+    if(alias_edges_count_==alias_edges_capacity_) {
+        const size_t nextCap=alias_edges_capacity_?alias_edges_capacity_*2:16;
+        if(nextCap>SIZE_MAX/sizeof(AliasEdge)) {alias_degraded_=true;return false;}
+        AliasEdge *made=IONewData(AliasEdge,nextCap);
+        if(!made) {alias_degraded_=true;return false;}
+        if(alias_edges_count_)memcpy(made,alias_edges_,sizeof(AliasEdge)*alias_edges_count_);
+        if(alias_edges_)IODeleteData(alias_edges_,AliasEdge,alias_edges_capacity_);
+        alias_edges_=made;
+        alias_edges_capacity_=nextCap;
+    }
+    alias_edges_[alias_edges_count_++]={a,b};
+    ++mappings_[a].alias_peers;
+    ++mappings_[b].alias_peers;
+    return true;
+}
+void NativeAdrenoVm::removeAliasEdgesFor(uint32_t slot)
+{
+    size_t i=0;
+    while(i<alias_edges_count_) {
+        const AliasEdge e=alias_edges_[i];
+        if(e.a==slot || e.b==slot) {
+            if(e.a<mapping_capacity_ && mappings_[e.a].alias_peers)--mappings_[e.a].alias_peers;
+            if(e.b<mapping_capacity_ && mappings_[e.b].alias_peers)--mappings_[e.b].alias_peers;
+            alias_edges_[i]=alias_edges_[--alias_edges_count_];
+        } else {
+            ++i;
+        }
+    }
+}
+void NativeAdrenoVm::trackImportedMap(Mapping *record,uint32_t my_slot)
+{
+    ++imported_count_;
+    const NativeAdrenoMemory *memory=record->memory;
+    const NativeAdrenoPhysicalSpan *spans=memory->spans();
+    const size_t sc=memory->spanCount();
+    if(NativeAdrenoMemory::ownsAnyPage(spans,sc)) {
+        record->alias_flags|=AliasOwned;
+        ++imported_aliases_owned_;
+    }
+    if(alias_degraded_)return;
+    if(my_slot>=NativeAdrenoPhysPageIndex::kSlotUnknown) {
+        alias_degraded_=true;
+        return;
+    }
+    const size_t bo_4k_pages=memory->bytes()>>12;
+    if(bo_4k_pages>SIZE_MAX-phys_index_.count() || !phys_index_.reserve(phys_index_.count()+bo_4k_pages)) {
+        alias_degraded_=true;
+        return;
+    }
+    bool need_exact_scan=false;
+    for(size_t si=0;si<sc && !alias_degraded_;++si) {
+        const uint64_t base=spans[si].physical;
+        const uint64_t end=base+spans[si].bytes;
+        for(uint64_t pa=base;pa<end;pa+=4096) {
+            uint32_t owner=NativeAdrenoPhysPageIndex::kSlotUnknown;
+            const auto res=phys_index_.addPage(pa>>12,my_slot,&owner);
+            switch(res) {
+            case NativeAdrenoPhysPageIndex::InsertedUnique:
+                break;
+            case NativeAdrenoPhysPageIndex::DuplicateSameSlot:
+                record->alias_flags|=AliasSelf;
+                break;
+            case NativeAdrenoPhysPageIndex::CollidedWithOwner:
+                if(!addAliasEdge(my_slot,owner)) {alias_degraded_=true;}
+                break;
+            case NativeAdrenoPhysPageIndex::CollidedMultiOrUnknown:
+                need_exact_scan=true;
+                break;
+            case NativeAdrenoPhysPageIndex::Saturated:
+            case NativeAdrenoPhysPageIndex::Full:
+                alias_degraded_=true;
+                break;
+            }
+            if(alias_degraded_)break;
+        }
+    }
+    if(!alias_degraded_ && need_exact_scan) {
+        if(!alias_scratch_ || sc>capacity_) {
+            alias_degraded_=true;
+            return;
+        }
+        /* Check self-overlap first, then construct O(log n) interval index over record's spans. */
+        if(sortSpansByPhysical(spans,alias_scratch_,sc))record->alias_flags|=AliasSelf;
+        for(size_t i=0;i<sc;++i)alias_scratch_[i]=(uint32_t)i;
+        NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> idx(spans,alias_scratch_,sc);
+        for(size_t k=0;k<high_ && !alias_degraded_;++k) {
+            if(k==my_slot)continue;
+            const Mapping &other=mappings_[k];
+            if(!other.memory || !other.mapped_spans || !other.memory->imported())continue;
+            if(other.phys_max<=record->phys_min || record->phys_max<=other.phys_min)continue;
+            const NativeAdrenoPhysicalSpan *osp=other.memory->spans();
+            const size_t osc=other.memory->spanCount();
+            for(size_t j=0;j<osc;++j) {
+                if(idx.overlaps(osp[j].physical,osp[j].bytes)) {
+                    if(!addAliasEdge(my_slot,(uint32_t)k))alias_degraded_=true;
+                    break;
+                }
+            }
+        }
+    }
+}
+void NativeAdrenoVm::trackImportedUnmap(Mapping *record,uint32_t my_slot)
+{
+    if(record->alias_flags&AliasOwned) {
+        if(imported_aliases_owned_)--imported_aliases_owned_;
+    }
+    if(record->alias_peers>0)removeAliasEdgesFor(my_slot);
+    if(!alias_degraded_) {
+        const NativeAdrenoPhysicalSpan *spans=record->memory->spans();
+        const size_t sc=record->memory->spanCount();
+        for(size_t si=0;si<sc;++si) {
+            const uint64_t base=spans[si].physical;
+            const uint64_t end=base+spans[si].bytes;
+            for(uint64_t pa=base;pa<end;pa+=4096)phys_index_.removePage(pa>>12,my_slot);
+        }
+    }
+    if(imported_count_)--imported_count_;
+    if(!imported_count_) {
+        phys_index_.release();
+        alias_edges_count_=0;
+        imported_aliases_owned_=0;
+        alias_degraded_=false;
+    }
+}
 static bool obs3MergeEntry(NativeAdrenoSubmitManifest *m,uint64_t vm_handle,uint32_t off_p,uint32_t cnt_p,uint8_t access)
 {
     if(!cnt_p || !access)return true;
@@ -763,13 +945,9 @@ void NativeAdrenoVm::obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,Native
     if(!attached_ || poisoned_)return;
     sync();
 
-    /* Collect care_[] mappings and verify bounded alias-check cap (<=64 care, <=512 spans). */
-    enum : size_t {MaxCare=64,MaxSpans=512};
-    uint32_t care_idx[MaxCare];
-    size_t care_n=0,total_spans=0;
+    /* Walk care_[] once for baseline byte & import-written counts (zero cap, zero alloc). */
     uint32_t care_impw=0;
     uint64_t actual_submit_bytes=0;
-    bool alias_uncertain=false;
     for(size_t i=0;i<care_count_;++i) {
         const Mapping &m=mappings_[care_[i]];
         if(!m.memory)continue;
@@ -777,70 +955,142 @@ void NativeAdrenoVm::obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,Native
             actual_submit_bytes+=m.memory->bytes();
             if(m.kind==NativeAdrenoKindImportWritten)++care_impw;
         }
-        if(m.work&(WorkSubmit|WorkComplete)) {
-            if(care_n<MaxCare)care_idx[care_n++]=care_[i];
-            else alias_uncertain=true;
-            total_spans+=m.memory->spanCount();
-            if(total_spans>MaxSpans)alias_uncertain=true;
-        }
     }
-    if(alias_uncertain) {
+    if(alias_degraded_ || imported_aliases_owned_>0) {
         resolved->complete=false;
         resolved->reasons|=(1u<<5); /* MANIFEST_REASON_ALIAS_UNCERTAIN */
     }
 
-    /* Same-VM physical-page alias closure across care_[] WorkSubmit|WorkComplete mappings. */
+    /* Exact same-VM physical-page alias closure via live AliasEdge graph (O(1) when alias_peers==0). */
     uint64_t alias_merged=0;
-    if(resolved->complete && resolved->count>0 && care_n>0) {
+    if(resolved->complete && resolved->count>0) {
         const uint32_t orig_count=resolved->count;
+        /* Self-aliased source BOs widen safely to whole-BO before peer propagation. */
+        for(uint32_t ei=0;ei<orig_count;++ei) {
+            NativeAdrenoManifestEntry &entry=resolved->entries[ei];
+            const Mapping *src=find(entry.vm_handle);
+            if(!src || !src->memory)continue;
+            if(src->alias_flags&AliasSelf) {
+                entry.offset_pages=0;
+                entry.page_count=(uint32_t)((src->memory->bytes()+4095)>>12);
+            }
+        }
         for(uint32_t ei=0;ei<orig_count && resolved->complete;++ei) {
             const NativeAdrenoManifestEntry e=resolved->entries[ei];
             const Mapping *src=find(e.vm_handle);
             if(!src || !src->memory)continue;
+            /* Fast path (99.9%+): BO shares zero physical pages with any other live imported BO. */
+            if(!src->alias_peers)continue;
+            const uint32_t src_slot=(uint32_t)(src-mappings_);
             const uint64_t decl_lo=(uint64_t)e.offset_pages<<12;
             const uint64_t decl_hi_raw=((uint64_t)e.offset_pages+(uint64_t)e.page_count)<<12;
             const uint64_t decl_hi=decl_hi_raw>src->memory->bytes()?src->memory->bytes():decl_hi_raw;
             if(decl_lo>=decl_hi)continue;
             const NativeAdrenoPhysicalSpan *ssp=src->memory->spans();
             const size_t ssc=src->memory->spanCount();
-            uint64_t s_cur=0;
-            for(size_t si=0;si<ssc && resolved->complete;++si) {
-                const uint64_t s_next=s_cur+ssp[si].bytes;
-                const uint64_t lo=s_cur>decl_lo?s_cur:decl_lo;
-                const uint64_t hi=s_next<decl_hi?s_next:decl_hi;
-                if(lo<hi) {
-                    const uint64_t p_lo=ssp[si].physical+(lo-s_cur);
-                    const uint64_t p_hi=ssp[si].physical+(hi-s_cur);
-                    for(size_t ci=0;ci<care_n && resolved->complete;++ci) {
-                        const Mapping &dst=mappings_[care_idx[ci]];
-                        if(dst.handle==src->handle || !dst.memory)continue;
-                        const NativeAdrenoPhysicalSpan *dsp=dst.memory->spans();
-                        const size_t dsc=dst.memory->spanCount();
-                        uint64_t d_cur=0;
-                        for(size_t di=0;di<dsc;++di) {
-                            const uint64_t dp_lo=dsp[di].physical;
-                            const uint64_t dp_hi=dp_lo+dsp[di].bytes;
-                            const uint64_t ov_lo=p_lo>dp_lo?p_lo:dp_lo;
-                            const uint64_t ov_hi=p_hi<dp_hi?p_hi:dp_hi;
-                            if(ov_lo<ov_hi) {
-                                const uint64_t dst_off=d_cur+(ov_lo-dp_lo);
-                                const uint64_t dst_end=d_cur+(ov_hi-dp_lo);
-                                const uint32_t off_p=(uint32_t)(dst_off>>12);
-                                const uint32_t end_p=(uint32_t)((dst_end+4095)>>12);
-                                if(end_p>off_p) {
-                                    if(!obs3MergeEntry(resolved,dst.handle,off_p,end_p-off_p,e.access)) {
-                                        resolved->complete=false;
-                                        resolved->reasons|=(1u<<4);
-                                        break;
+            for(size_t ai=0;ai<alias_edges_count_ && resolved->complete;++ai) {
+                const AliasEdge edge=alias_edges_[ai];
+                const uint32_t peer_slot=edge.a==src_slot?edge.b:(edge.b==src_slot?edge.a:UINT32_MAX);
+                if(peer_slot==UINT32_MAX)continue;
+                const Mapping &dst=mappings_[peer_slot];
+                if(!dst.memory || !(dst.work&(WorkSubmit|WorkComplete)))continue;
+                if(dst.phys_max<=src->phys_min || src->phys_max<=dst.phys_min)continue;
+                const NativeAdrenoPhysicalSpan *dsp=dst.memory->spans();
+                const size_t dsc=dst.memory->spanCount();
+                if(dst.alias_flags&AliasSelf) {
+                    const uint32_t whole_pages=(uint32_t)((dst.memory->bytes()+4095)>>12);
+                    if(!obs3MergeEntry(resolved,dst.handle,0,whole_pages,e.access)) {
+                        resolved->complete=false;
+                        resolved->reasons|=(1u<<4);
+                        break;
+                    }
+                    ++alias_merged;
+                    continue;
+                }
+                if(ssc<=4096 && dsc<=4096 && ssc*dsc<=4096) {
+                    uint64_t s_cur=0;
+                    for(size_t si=0;si<ssc && resolved->complete;++si) {
+                        const uint64_t s_next=s_cur+ssp[si].bytes;
+                        const uint64_t lo=s_cur>decl_lo?s_cur:decl_lo;
+                        const uint64_t hi=s_next<decl_hi?s_next:decl_hi;
+                        if(lo<hi) {
+                            const uint64_t p_lo=ssp[si].physical+(lo-s_cur);
+                            const uint64_t p_hi=ssp[si].physical+(hi-s_cur);
+                            for(size_t di=0;di<dsc;++di) {
+                                const uint64_t dp_lo=dsp[di].physical;
+                                const uint64_t dp_hi=dp_lo+dsp[di].bytes;
+                                const uint64_t ov_lo=p_lo>dp_lo?p_lo:dp_lo;
+                                const uint64_t ov_hi=p_hi<dp_hi?p_hi:dp_hi;
+                                if(ov_lo<ov_hi) {
+                                    const uint64_t dst_off=dsp[di].offset+(ov_lo-dp_lo);
+                                    const uint64_t dst_end=dsp[di].offset+(ov_hi-dp_lo);
+                                    const uint32_t off_p=(uint32_t)(dst_off>>12);
+                                    const uint32_t end_p=(uint32_t)((dst_end+4095)>>12);
+                                    if(end_p>off_p) {
+                                        if(!obs3MergeEntry(resolved,dst.handle,off_p,end_p-off_p,e.access)) {
+                                            resolved->complete=false;
+                                            resolved->reasons|=(1u<<4);
+                                            break;
+                                        }
+                                        ++alias_merged;
                                     }
-                                    ++alias_merged;
                                 }
                             }
-                            d_cur+=dsp[di].bytes;
                         }
+                        s_cur=s_next;
                     }
+                } else if(alias_scratch_ && dsc<=capacity_) {
+                    /* dst has !(dst.alias_flags & AliasSelf), so its spans are pairwise disjoint in PA;
+                     * sort once into alias_scratch_ and binary-search each declared src span in O(S_src log S_dst). */
+                    sortSpansByPhysical(dsp,alias_scratch_,dsc);
+                    uint64_t s_cur=0;
+                    for(size_t si=0;si<ssc && resolved->complete;++si) {
+                        const uint64_t s_next=s_cur+ssp[si].bytes;
+                        const uint64_t lo=s_cur>decl_lo?s_cur:decl_lo;
+                        const uint64_t hi=s_next<decl_hi?s_next:decl_hi;
+                        if(lo<hi) {
+                            const uint64_t p_lo=ssp[si].physical+(lo-s_cur);
+                            const uint64_t p_hi=ssp[si].physical+(hi-s_cur);
+                            size_t b_lo=0,b_hi=dsc;
+                            while(b_lo<b_hi) {
+                                const size_t mid=b_lo+(b_hi-b_lo)/2;
+                                const auto &sp=dsp[alias_scratch_[mid]];
+                                if(sp.physical+sp.bytes<=p_lo)b_lo=mid+1;else b_hi=mid;
+                            }
+                            for(size_t k=b_lo;k<dsc && resolved->complete;++k) {
+                                const auto &sp=dsp[alias_scratch_[k]];
+                                if(sp.physical>=p_hi)break;
+                                const uint64_t dp_lo=sp.physical;
+                                const uint64_t dp_hi=dp_lo+sp.bytes;
+                                const uint64_t ov_lo=p_lo>dp_lo?p_lo:dp_lo;
+                                const uint64_t ov_hi=p_hi<dp_hi?p_hi:dp_hi;
+                                if(ov_lo<ov_hi) {
+                                    const uint64_t dst_off=sp.offset+(ov_lo-dp_lo);
+                                    const uint64_t dst_end=sp.offset+(ov_hi-dp_lo);
+                                    const uint32_t off_p=(uint32_t)(dst_off>>12);
+                                    const uint32_t end_p=(uint32_t)((dst_end+4095)>>12);
+                                    if(end_p>off_p) {
+                                        if(!obs3MergeEntry(resolved,dst.handle,off_p,end_p-off_p,e.access)) {
+                                            resolved->complete=false;
+                                            resolved->reasons|=(1u<<4);
+                                            break;
+                                        }
+                                        ++alias_merged;
+                                    }
+                                }
+                            }
+                        }
+                        s_cur=s_next;
+                    }
+                } else {
+                    const uint32_t whole_pages=(uint32_t)((dst.memory->bytes()+4095)>>12);
+                    if(!obs3MergeEntry(resolved,dst.handle,0,whole_pages,e.access)) {
+                        resolved->complete=false;
+                        resolved->reasons|=(1u<<4);
+                        break;
+                    }
+                    ++alias_merged;
                 }
-                s_cur=s_next;
             }
         }
     }
