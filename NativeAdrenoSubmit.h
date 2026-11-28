@@ -4,6 +4,7 @@
 #include "NativeAdrenoPreempt.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoGlobalImportIndex.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -173,13 +174,14 @@ private:
      * overflow_gen starts at 1 and increments on slot eviction, incomplete fallback submit, or recovery/reset. */
     enum : uint32_t { SurfaceGenSlots = 256 };
     struct SurfaceGenEntry {
-        uint64_t first_pa=0,mid_pa=0,last_pa=0;
+        uint64_t first_pa=0,mid_pa=0,last_pa=0,byte_len=0;
         uint32_t gen=0;
         uint32_t lru=0;
     };
     SurfaceGenEntry surface_gen_[SurfaceGenSlots]{};
     uint32_t surface_gen_overflow_=1;
     uint32_t surface_gen_lru_=0;
+    NativeAdrenoGlobalImportIndex global_imports_{};
     void resetSurfaceGenTable();
     void bumpSurfaceGenOverflow();
     void recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete);
@@ -196,6 +198,7 @@ private:
     /* The ring a job ran on (the first ring when there is one only). Everything that reads or writes that ring's registers goes
      * through it. */
     NativeAdrenoRing *ring(unsigned index=0) {return index<ring_count_?rings_[index]:ring_;}
+    const NativeAdrenoRing *ring(unsigned index=0) const {return index<ring_count_?rings_[index]:ring_;}
     void driveSwitch(const NativeAdrenoRingClock *clock);
     /* The ring's wait for wait(): held, a fence a job holds (NativeAdrenoRing::wait), otherwise an earlier one (observeFence). With
      * two rings a wait that pauses drives the switch between them after every pause. */
@@ -269,7 +272,7 @@ public:
         return true;
     }
     NativeAdrenoSubmit()=default;
-    ~NativeAdrenoSubmit()=default;
+    ~NativeAdrenoSubmit() {global_imports_.release();}
     NativeAdrenoSubmit(const NativeAdrenoSubmit &)=delete;
     NativeAdrenoSubmit &operator=(const NativeAdrenoSubmit &)=delete;
     IOReturn attach(NativeAdrenoVm *,NativeAdrenoRing *);
@@ -317,8 +320,18 @@ public:
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */
     IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *,uint32_t fault_status=0);
-    /* M4.8 3D-4: query monotonic GPU write generation ((overflow_gen << 32) | entry_gen); 0 if invalid. */
-    uint64_t querySurfaceGen(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa) const;
+    /* M4.8/M4.9 3D-4: query monotonic GPU write generation ((overflow_gen << 32) | entry_gen); 0 if invalid. */
+    uint64_t querySurfaceGen(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,uint64_t byte_len=0) const;
+    /* M4.9 #767 Fix #4: device-global partial imported alias tracking across all client VMs. */
+    void trackImportedSurfaceMap(const NativeAdrenoMemory *memory) {global_imports_.trackMap(memory);}
+    void trackImportedSurfaceUnmap(const NativeAdrenoMemory *memory) {global_imports_.trackUnmap(memory);}
+    bool hasPartialImportedAlias() const {return global_imports_.hasPartialAlias();}
+    size_t partialImportedAliasPages() const {return global_imports_.partialAliasPages();}
+    /* M4.9 R2-1: software-retired fence status clamping strictly against ALL job.active entries
+     * (NEVER advances past an active job before release(*job) + acquireImportedScoped() finished). */
+    bool softwareFenceStatus(uint32_t *submitted,uint32_t *global_retired,uint32_t ring_retired[2]) const;
+    uint32_t recoveryEpoch() const {return recovery_epoch_;}
+    bool preemptDead() const {return preempt_dead_;}
     bool poisoned() const {return poisoned_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}

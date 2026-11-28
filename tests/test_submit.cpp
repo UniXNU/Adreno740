@@ -821,6 +821,40 @@ int main()
             NativeAdrenoRecovery recOut={};
             CHECK(p.submit.recover(restartHook,nullptr,&ringclock,&recOut,0)==0);
             CHECK(spy.calls==4);
+        
+        /* M4.9 R2-1: softwareFenceStatus() MUST clamp against ALL job.active entries (NEVER raw HW fence)
+         * and expose per-ring retired fences for dual-ring inversion. */
+        {
+            uint32_t sub = 0, gret = 0, rret[2] = {0, 0};
+            CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret));
+            CHECK(gret == sub);
+            const uint32_t recBefore = p.submit.recoveryEpoch();
+
+            /* Case 1: Active job on r0 with HW fence ALREADY done -> softwareFenceStatus MUST clamp < hfA! */
+            uint32_t hfA = 0;
+            p.submit.nextPriority(0); CHECK(p.submit.submit(&p.vm, &buffer, 1, 8, &hfA, &ringclock) == 0);
+            fencemem[0] = p.ring.writePointer(); fencemem[1] = hfA; /* HW finished, retireCompleted() NOT called yet! */
+            CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret));
+            CHECK(sub == hfA && gret == hfA - 1 && rret[0] == hfA - 1);
+
+            /* Case 2: Dual-ring inversion: keep r0 HW < hfA BEFORE submitting lfB on r1 so submit() does not retire hfA! */
+            fencemem[1] = hfA - 1;
+            uint32_t lfB = 0;
+            p.submit.nextPriority(3); CHECK(p.submit.submit(&p.vm, &buffer, 1, 9, &lfB, &ringclock) == 0);
+            CHECK(lfB == hfA + 1);
+            lowfence[0] = low.writePointer(); lowfence[1] = lfB;
+            CHECK(p.submit.retireCompleted() == 0);
+            CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret));
+            CHECK(sub == lfB && gret == hfA - 1 && rret[0] == hfA - 1 && rret[1] == lfB);
+
+            /* Now retire r0 (hfA): both global_retired and ring_retired[0] catch up! */
+            fencemem[0] = p.ring.writePointer(); fencemem[1] = hfA;
+            CHECK(p.submit.retireCompleted() == 0);
+            CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret));
+            CHECK(sub == lfB && gret == lfB && rret[0] == hfA && rret[1] == lfB);
+            CHECK(p.submit.recoveryEpoch() == recBefore);
+            std::puts("PASS M4.9 R2-1 softwareFenceStatus (active-job clamp + dual-ring inversion)");
+        }
         }
         native_adreno_register_display_wake(nullptr,nullptr);
         /* Unregistered callback never fires. */

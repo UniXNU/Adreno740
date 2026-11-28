@@ -95,7 +95,7 @@ struct NativeAdrenoSubmitManifest {
     uint32_t reasons; /* bits 0..7 wire reasons, bit 8 kernel_invalid_handle */
     uint32_t count;
     uint64_t seq;
-    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestAccesses];
+    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestLegacyAccesses];
 };
 /* OPT-E1: physical page identity of a GPU-written mapping captured at submit time. */
 struct NativeAdrenoWriteTarget {
@@ -251,6 +251,7 @@ public:
                              NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const;
     /* M4.8 3D-4: extract physical page identity for a live imported mapping handle. */
     bool describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const;
+    static bool extractSurfaceTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out);
     /* Diagnostic, never a proof of coherence: the 32-bit word at a mapped GPU address as the kernel's cacheable alias reads it
      * and, when the board installed native_adreno_dram_read32, as DRAM reads it through an uncached mapping (else ~0). */
     IOReturn sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const;

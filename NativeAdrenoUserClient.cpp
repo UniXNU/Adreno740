@@ -12,6 +12,9 @@ extern "C" volatile uint32_t native_adreno_trace_stage;
 extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0;extern volatile uint32_t native_adreno_io_coherent;}
 bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
 bool NativeAdrenoUserClient::systemWriteCombined() {return native_adreno_wc_enabled && !ownedCoherent();}
+static bool gNativeAdrenoStatusPageEnabled=false;
+bool NativeAdrenoUserClient::statusPageEnabled() {return gNativeAdrenoStatusPageEnabled;}
+void NativeAdrenoUserClient::setStatusPageEnabled(bool enabled) {gNativeAdrenoStatusPageEnabled=enabled;}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are this file's
  * checks, 10..19 NativeAdrenoMemory::importTask's. */
 extern "C" {volatile uint64_t native_adreno_import_diag[10];}
@@ -210,7 +213,8 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->input_bits=input_bits_;params->output_bits=output_bits_;
     params->flags=NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u)|
-        NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed;params->max_bo_bytes=maxBoBytes();
+        NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
+        (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u);params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
 /* Per client slot (4, the kernel's own client last): [0] live objects now, [1] their peak, [2] refused BoAllocs, [3] last refusal status,
@@ -339,6 +343,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
     if(status)return status;
+    if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
     if(end>window_peak_)window_peak_=end;
     if(window_bytes_ && window_peak_>window_start_)clientStats(stats_slot_)[5]=(uint32_t)((window_peak_-window_start_)>>20);
@@ -367,6 +372,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         const IOReturn unmap=vm_->unmap(entry->mapped);
         native_adreno_trace_stage=4;
         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
+        if(entry->memory.imported())submit_->trackImportedSurfaceUnmap(&entry->memory);
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const size_t bytes=entry->memory.bytes();
@@ -421,7 +427,7 @@ IOReturn NativeAdrenoUserClient::getSurfaceGen(const NativeAdrenoAbiSurfaceGenQu
     if(!e || !e->mapped_state || !e->memory.imported())return kIOReturnSuccess;
     NativeAdrenoWriteTarget target{};
     if(!vm_->describeSurfaceTarget(e->mapped,&target))return kIOReturnSuccess;
-    reply->gen=submit_->querySurfaceGen(target.first_pa,target.mid_pa,target.last_pa);
+    reply->gen=submit_->querySurfaceGen(target.first_pa,target.mid_pa,target.last_pa,target.byte_len);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
@@ -434,23 +440,40 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
 {
     if(!request || !reply)return kIOReturnBadArgument;reply->fence=0;
     if(!open_)return kIOReturnNotReady;
-    if(request->access_count>NativeAdrenoAbiMaxManifestAccesses ||
+    const bool has_cpu_tags=(request->manifest_flags & NativeAdrenoManifestFlagHasCpuTags)!=0;
+    const uint32_t max_entries=has_cpu_tags?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses;
+    if(request->access_count>max_entries ||
        request->base.reserved ||
        (request->manifest_flags & ~NativeAdrenoManifestFlagKnownMask))
         return kIOReturnBadArgument;
     NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;
     snap={};
     snap.has_manifest=(request->manifest_flags & NativeAdrenoManifestFlagHasManifest)!=0;
-    snap.has_cpu_tags=(request->manifest_flags & NativeAdrenoManifestFlagHasCpuTags)!=0;
+    snap.has_cpu_tags=has_cpu_tags;
     snap.reasons=(request->manifest_flags >> NativeAdrenoManifestReasonShift) & NativeAdrenoManifestReasonMask;
     snap.complete=snap.has_manifest && (request->manifest_flags & NativeAdrenoManifestFlagComplete)!=0 && snap.reasons==0;
     snap.seq=request->manifest_seq;
+    /* M4.9 (#767 Fix #3): Explicit wire layout discrimination by NativeAdrenoManifestFlagHasCpuTags:
+     *   - set   : 40 x 24 B NativeAdrenoAbiSubmitAccess (with cpu_tag)
+     *   - clear : 60 x 16 B NativeAdrenoAbiSubmitAccessLegacy (cpu_tag = 0; copied via memcpy, zero UB) */
+    NativeAdrenoAbiSubmitAccessLegacy legacy_accesses[NativeAdrenoAbiMaxManifestLegacyAccesses];
+    if(!has_cpu_tags && request->access_count) {
+        memcpy(legacy_accesses,request->accesses,request->access_count*sizeof(NativeAdrenoAbiSubmitAccessLegacy));
+    }
     for(uint32_t i=0;i<request->access_count;++i) {
-        const NativeAdrenoAbiSubmitAccess &a=request->accesses[i];
-        const uint32_t pages=a.pages_and_flags & NativeAdrenoAccessPageCountMask;
-        const uint8_t acc=(uint8_t)((a.pages_and_flags >> 30) & 3u);
-        Entry *e=find(a.handle);
-        const uint64_t off_bytes=(uint64_t)a.offset_pages<<12;
+        uint64_t bo_handle=0,cpu_tag=0;
+        uint32_t offset_pages=0,pages_and_flags=0;
+        if(has_cpu_tags) {
+            const NativeAdrenoAbiSubmitAccess &a=request->accesses[i];
+            bo_handle=a.handle;offset_pages=a.offset_pages;pages_and_flags=a.pages_and_flags;cpu_tag=a.cpu_tag;
+        } else {
+            const NativeAdrenoAbiSubmitAccessLegacy &a=legacy_accesses[i];
+            bo_handle=a.handle;offset_pages=a.offset_pages;pages_and_flags=a.pages_and_flags;cpu_tag=0;
+        }
+        const uint32_t pages=pages_and_flags & NativeAdrenoAccessPageCountMask;
+        const uint8_t acc=(uint8_t)((pages_and_flags >> 30) & 3u);
+        Entry *e=find(bo_handle);
+        const uint64_t off_bytes=(uint64_t)offset_pages<<12;
         const uint64_t len_bytes=(uint64_t)pages<<12;
         if(!e || !e->mapped_state || !pages || !acc ||
            off_bytes>e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes) {
@@ -458,7 +481,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
             snap.reasons|=(1u<<8); /* kernel_invalid_handle */
             continue;
         }
-        snap.entries[snap.count++]={e->mapped,a.offset_pages,pages,acc,snap.has_cpu_tags?a.cpu_tag:0};
+        snap.entries[snap.count++]={e->mapped,offset_pages,pages,acc,cpu_tag};
     }
     return submitInner(&request->base,&snap,reply,clock);
 }

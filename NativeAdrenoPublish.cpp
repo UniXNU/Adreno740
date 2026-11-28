@@ -115,6 +115,11 @@ enum : UInt32 {NativeAdrenoMailboxType=0xC0DE,NativeAdrenoMailboxMagic=0x4d41494
 namespace {
 IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
+/* M4.9 R2-1: Single 4 KiB read-only shared fence/status page mapped into userspace via
+ * IOConnectMapMemory64(NativeAdrenoStatusPageType). Updated ONLY under g.lock via seqlock. */
+IOBufferMemoryDescriptor *gStatusPage=nullptr;
+NativeAdrenoSharedStatus *gStatusLine=nullptr;
+bool gStatusPageEnabled=false;
 volatile bool gPollerStarted=false;
 /* True while the owner's task holds a mapping of the mailbox page: only then can a request appear. Written under g.lock; the poller
  * reads it once without the lock as a hint and again under it. Its address is the poller's sleep event. */
@@ -243,7 +248,34 @@ struct Published {
      * gpu-fence-wake=0, a waiter pauses on the board's clock instead. */
     volatile bool interrupts=false;
     bool wake_by_interrupt=true;
+    uint32_t fault_epoch=0;
 } g;
+/* M4.9 R2-1: Publish software-retired fence & status snapshot to the global RO status page.
+ * MUST be called under g.lock strictly AFTER retireCompleted()/release(*job)/acquireImportedScoped(). */
+static void publishSharedStatus()
+{
+    NativeAdrenoSharedStatus *p=gStatusLine;
+    if(!p || !gStatusPageEnabled || !g.submit)return;
+    uint32_t issued=0,g_ret=0,r_ret[2]={0,0};
+    const bool ok=g.submit->softwareFenceStatus(&issued,&g_ret,r_ret);
+    const bool poisoned=!ok || g.submit->poisoned() || g.submit->preemptDead();
+    uint32_t flags=0;
+    if(poisoned)flags|=NativeAdrenoStatusPoisoned;
+    else if(g.interrupts && g.wake_by_interrupt)flags|=NativeAdrenoStatusIrqRetire;
+    if(g.submit->preemption())flags|=NativeAdrenoStatusPreemption;
+    const uint32_t s=__atomic_load_n(&p->seq,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->seq,s+1u,__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE); /* prevent payload stores reordering before odd seq */
+    __atomic_store_n(&p->flags,flags,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->submitted,issued,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->global_retired,g_ret,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->ring_retired[0],r_ret[0],__ATOMIC_RELAXED);
+    __atomic_store_n(&p->ring_retired[1],r_ret[1],__ATOMIC_RELAXED);
+    __atomic_store_n(&p->fault_epoch,g.fault_epoch,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->suspends,(uint32_t)g.status.counts().suspends,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->recovery_epoch,g.submit->recoveryEpoch(),__ATOMIC_RELAXED);
+    __atomic_store_n(&p->seq,s+2u,__ATOMIC_RELEASE); /* publishes snapshot + prior dc civac/dsb sy */
+}
 /* The completion pass: what msm does on every CP_CACHE_FLUSH_TS interrupt (a6xx_irq: msm_gpu_retire, then a6xx_preempt_trigger) and
  * once per hang check period for an interrupt that never came (hangcheck_handler). Finished jobs are retired, which lets go of their
  * buffers and looks at the switch between the two rings again: a ring that went idle leaves the CP to the other ring's queued work, and
@@ -256,6 +288,7 @@ void fencePass(bool periodic)
     IOLockLock(g.lock);
     const NativeAdrenoPreemptStats before=g.submit->preemptStats();
     (void)g.submit->retireCompleted();
+    publishSharedStatus();
     const NativeAdrenoPreemptStats after=g.submit->preemptStats();
     IOLockLock(g.wake_lock);
     for(FenceWaiter *w=g.waiters;w;w=w->next)
@@ -380,6 +413,8 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 }
                 if(status)g.status.noteFault();
                 if(!status)g.status.noteSuspend();
+                if(status || result.guilty)++g.fault_epoch;
+                publishSharedStatus();
             }
         }
         IOLockUnlock(g.lock);
@@ -696,6 +731,15 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         *options=kIOMapAnywhere|kIOMapInhibitCache;   /* firmware framebuffer: device memory, never cached by the CPU */
         return kIOReturnSuccess;
     }
+    if(type==NativeAdrenoStatusPageType) {
+        if(!live_ || !gStatusPageEnabled || !gStatusPage)return kIOReturnNotReady;
+        gStatusPage->retain();
+        *memory=gStatusPage;
+        /* XNU kIOMapReadOnly (0x1000) is outside kIOMapUserOptionsMask (0x0fff), so userspace
+         * cannot strip RO protection; normal cached CPU<->CPU coherent page. */
+        *options=kIOMapAnywhere|kIOMapReadOnly;
+        return kIOReturnSuccess;
+    }
     if(type==NativeAdrenoMailboxType) {
         if(live_ && gMailbox && gMailboxOwner==this) {
             gMailbox->retain();
@@ -875,6 +919,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
                 lockTimed(lockWait);
                 status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;
+                publishSharedStatus();
                 unlockTimed(lockWait);
                 polled=true;
                 waited=g.clock.now_us(g.clock.cookie)-began;
@@ -898,6 +943,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 if(!polled) {
                     lockTimed(lockWait);
                     status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;
+                    publishSharedStatus();
                     unlockTimed(lockWait);
                     waited=g.clock.now_us(g.clock.cookie)-began;
                 }
@@ -948,6 +994,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
         if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
         status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
+        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodWaitFence)
+            publishSharedStatus();
         if(connection->live_)connection->core_->offerSystemPages(nullptr);
         if(connection->live_ && freeing)connection->core_->collectFreedPages(nullptr);
         if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
@@ -1426,6 +1474,7 @@ extern "C" bool native_adreno_preempt_irq()
      * before it starts another), so nothing waits on the lock from this path. */
     if(!IOLockTryLock(g.lock))return false;
     const bool done=g.submit->preemptIrq();
+    if(g.submit->preemptDead())publishSharedStatus();
     IOLockUnlock(g.lock);
     return done;
 }
@@ -1504,6 +1553,28 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
             [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
     }
     native_adreno_cp_aperture[3]=submit->tableMode();
+    {
+        unsigned status_page=1;
+        PE_parse_boot_argn("gpu-status-page",&status_page,sizeof status_page);
+        gStatusPageEnabled=status_page!=0;
+        if(gStatusPageEnabled && !gStatusPage) {
+            gStatusPage=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+            if(gStatusPage) {
+                void *bytes=gStatusPage->getBytesNoCopy();
+                if(bytes) {
+                    memset(bytes,0,4096);
+                    gStatusLine=static_cast<NativeAdrenoSharedStatus *>(bytes);
+                    gStatusLine->magic=NativeAdrenoStatusPageMagic;
+                    gStatusLine->version=NativeAdrenoStatusPageVer;
+                } else {
+                    gStatusPage->release();gStatusPage=nullptr;
+                }
+            }
+        }
+        gStatusPageEnabled=gStatusPageEnabled && gStatusLine!=nullptr;
+        NativeAdrenoUserClient::setStatusPageEnabled(gStatusPageEnabled);
+        if(gStatusPageEnabled)publishSharedStatus();
+    }
     g.service=service;g.published=true;
     gpuTraceEvent(GpuTraceConfig,0,1,submit->tableMode(),submit->preemption(),input_bits,output_bits,submit->preemptionMode());
 #ifdef NATIVE_GPU_BUILD_ID

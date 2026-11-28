@@ -239,7 +239,7 @@ int main()
     resetObs3Stats();
     NativeAdrenoAbiSubmitManifest man{};
     man.base = leg;
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
     man.access_count = 2;
     man.manifest_seq = 42;
     man.accesses[0] = {boA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};  /* 8 KiB RO inside 16 KiB BO A */
@@ -278,7 +278,7 @@ int main()
     resetObs3Stats();
     man = {};
     man.base = leg;
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
     man.access_count = 1;
     man.accesses[0] = {boD, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
@@ -314,7 +314,7 @@ int main()
     resetObs3Stats();
     man = {};
     man.base = leg;
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags |
                          ((1u << 2) << NativeAdrenoManifestReasonShift);
     man.access_count = 1;
     man.accesses[0] = {boA, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
@@ -329,7 +329,7 @@ int main()
     resetObs3Stats();
     man = {};
     man.base = leg;
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
     man.access_count = 1;
     man.accesses[0] = {0xdeadbeefULL, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
@@ -342,13 +342,13 @@ int main()
     /* 7. Wire protocol rejections: access_count > 60, unknown manifest_flags, bad input size. */
     man = {};
     man.base = leg;
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
     man.access_count = NativeAdrenoAbiMaxManifestAccesses + 1;
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnBadArgument);
     man.access_count = 0;
     man.manifest_flags = (1u << 31); /* unknown flag bit */
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnBadArgument);
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man) - 1, &rep, sizeof(rep), &ringclock) == kIOReturnBadArgument);
 
     /* 8. Non-WS client (stats_slot_ == 1) updates [0] (all) only, NOT [1] (ws). */
@@ -369,7 +369,7 @@ int main()
     man = {};
     man.base.buffer_count = 1;
     man.base.buffers[0] = {ib2.handle, 0x800000, 256};
-    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+    man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
     man.access_count = 1;
     man.accesses[0] = {boF, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
     CHECK(p2.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
@@ -438,7 +438,7 @@ int main()
         NativeAdrenoAbiSubmitManifest sman{};
         sman.base.buffer_count = 1;
         sman.base.buffers[0] = {ib3.handle, 0x800000, 256};
-        sman.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        sman.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
         sman.access_count = 3;
         sman.accesses[0] = {sA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};
         sman.accesses[1] = {sB, 2, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
@@ -614,7 +614,7 @@ int main()
         NativeAdrenoAbiSubmitManifest m10{};
         m10.base.buffer_count = 1;
         m10.base.buffers[0] = {ib10.handle, 0x800000, 256};
-        m10.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        m10.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
         m10.access_count = 4;
         m10.accesses[0] = {bo70[3],  0, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};                               /* 8 KiB RO */
         m10.accesses[1] = {bo70[17], 4, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};                               /* 8 KiB RO */
@@ -854,7 +854,7 @@ int main()
         NativeAdrenoAbiSubmitManifest mApp{};
         mApp.base.queue = q1.queue; mApp.base.buffer_count = 1;
         mApp.base.buffers[0] = {ib11.handle, 0x800000, 16};
-        mApp.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        mApp.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
         mApp.manifest_seq = 1; mApp.access_count = 1;
         mApp.accesses[0] = {appB, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};
         NativeAdrenoAbiSubmitReply repApp{};
@@ -866,7 +866,7 @@ int main()
         NativeAdrenoAbiSubmitManifest mWs{};
         mWs.base.queue = q0.queue; mWs.base.buffer_count = 1;
         mWs.base.buffers[0] = {ib11.handle, 0x800000, 16};
-        mWs.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
+        mWs.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
         mWs.manifest_seq = 2; mWs.access_count = 1;
         mWs.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};
         NativeAdrenoAbiSubmitReply repWs{};
@@ -1143,12 +1143,102 @@ int main()
             fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
         }
 
+        /* 15.1 M4.9 (#767 Fix #3): Method 19 wire ABI discrimination (HasCpuTags=0 -> 60x16B legacy; HasCpuTags=1 -> 40x24B). */
+        {
+            /* Legacy 16 B layout: 2 entries at 16 B stride + boundary 60 ok / 61 rejected. */
+            NativeAdrenoAbiSubmitManifest leg{};
+            leg.base.queue = q12.queue;
+            leg.base.buffer_count = 1;
+            leg.base.buffers[0] = {ib12.handle, 0x800000, 16};
+            leg.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete; /* HasCpuTags == 0 */
+            leg.manifest_seq = 50;
+            NativeAdrenoAbiSubmitAccessLegacy legEntries[NativeAdrenoAbiMaxManifestLegacyAccesses]{};
+            for (uint32_t i = 0; i < 60; ++i) {
+                legEntries[i] = {boS1, 0, 4u | NativeAdrenoAccessFlagRead};
+            }
+            leg.access_count = 60;
+            memcpy(leg.accesses, legEntries, 60 * sizeof(NativeAdrenoAbiSubmitAccessLegacy));
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &leg, sizeof(leg), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+            fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+            leg.access_count = 61;
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &leg, sizeof(leg), &rep, sizeof(rep), &ringclock) == kIOReturnBadArgument);
+
+            /* Verify entry[1] at 16 B offset is parsed as a real GPU WRITE (not misread at 24 B stride!). */
+            const uint64_t gBeforeLeg = queryGen(boS1);
+            leg.access_count = 2;
+            leg.manifest_seq = 51;
+            legEntries[0] = {ib12.handle, 0, 1u | NativeAdrenoAccessFlagRead};
+            legEntries[1] = {boS1, 0, 4u | NativeAdrenoAccessFlagWrite};
+            memset(leg.accesses, 0, sizeof(leg.accesses));
+            memcpy(leg.accesses, legEntries, 2 * sizeof(NativeAdrenoAbiSubmitAccessLegacy));
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &leg, sizeof(leg), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+            fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+            const uint64_t gAfterLeg = queryGen(boS1);
+            CHECK(gAfterLeg != gBeforeLeg && (gAfterLeg >> 32) == (gBeforeLeg >> 32));
+
+            /* Seeded 24 B layout: 40 ok / 41 rejected. */
+            NativeAdrenoAbiSubmitManifest seedM{};
+            seedM.base.queue = q12.queue;
+            seedM.base.buffer_count = 1;
+            seedM.base.buffers[0] = {ib12.handle, 0x800000, 16};
+            seedM.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
+            seedM.manifest_seq = 52;
+            for (uint32_t i = 0; i < 40; ++i) seedM.accesses[i] = {boS1, 0, 4u | NativeAdrenoAccessFlagRead, tag1};
+            seedM.access_count = 40;
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &seedM, sizeof(seedM), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+            fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+            seedM.access_count = 41;
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &seedM, sizeof(seedM), &rep, sizeof(rep), &ringclock) == kIOReturnBadArgument);
+        }
+
+        /* 15.2 M4.9 (#767 Fix #4): SurfaceGenTable byte_len + device-global partial imported alias detection. */
+        {
+            CHECK(!p12.execbuf.hasPartialImportedAlias() && p12.execbuf.partialImportedAliasPages() == 0);
+            /* Whole-IOSurface second import with identical {first,mid,last,byte_len} -> still 0 partial aliases! */
+            fixture.next_physical = physS1;
+            const uint64_t boWhole2 = importWritable(p12, 0x37000000, 65536, 0x980000);
+            CHECK(!p12.execbuf.hasPartialImportedAlias() && p12.execbuf.partialImportedAliasPages() == 0);
+
+            /* Partial sub-range import (4 KiB slice of physS1 16 KiB backing) -> triggers partial alias! */
+            fixture.next_physical = physS1 + 8192;
+            const uint64_t boPartial = importWritable(p12, 0x38000000, 4096, 0x990000);
+            CHECK(p12.execbuf.hasPartialImportedAlias() && p12.execbuf.partialImportedAliasPages() == 1);
+
+            /* GPU write to boPartial MUST bump overflow_gen so boS1 querySurfaceGen() changes! */
+            NativeAdrenoAbiSurfaceGenQuery qS1{boS1};
+            NativeAdrenoAbiSurfaceGenReply rBefore{}, rAfter{};
+            CHECK(p12.client.dispatch(NativeAdrenoMethodGetSurfaceGen, &qS1, sizeof(qS1), &rBefore, sizeof(rBefore), &ringclock) == kIOReturnSuccess);
+            auto mPart = makeSeedMan(53, boPartial, 0, 1, NativeAdrenoAccessFlagWrite, tag1);
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &mPart, sizeof(mPart), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+            fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+            CHECK(p12.client.dispatch(NativeAdrenoMethodGetSurfaceGen, &qS1, sizeof(qS1), &rAfter, sizeof(rAfter), &ringclock) == kIOReturnSuccess);
+            CHECK((rAfter.gen >> 32) > (rBefore.gen >> 32));
+
+            /* Unmap all three sharing physS1 -> partial alias count returns cleanly to 0. */
+            for (uint64_t h : {boPartial, boWhole2}) {
+                NativeAdrenoAbiBoFree fr{h};
+                CHECK(p12.client.freeBo(&fr) == kIOReturnSuccess);
+            }
+        }
+
+        /* 15.3 M4.9 (R2-1): NativeAdrenoParamsStatusPage advertisement toggle. */
+        {
+            NativeAdrenoAbiParams qp{};
+            NativeAdrenoUserClient::setStatusPageEnabled(false);
+            CHECK(p12.client.query(&qp) == kIOReturnSuccess && !(qp.flags & NativeAdrenoParamsStatusPage));
+            NativeAdrenoUserClient::setStatusPageEnabled(true);
+            CHECK(p12.client.query(&qp) == kIOReturnSuccess && (qp.flags & NativeAdrenoParamsStatusPage));
+            NativeAdrenoUserClient::setStatusPageEnabled(false);
+        }
+
         NativeAdrenoAbiQueue cq12{q12.queue};
         CHECK(p12.client.closeQueue(&cq12) == kIOReturnSuccess);
         for (uint64_t h : {ib12.handle, boS1}) {
             NativeAdrenoAbiBoFree fr{h};
             CHECK(p12.client.freeBo(&fr) == kIOReturnSuccess);
         }
+        CHECK(!p12.execbuf.hasPartialImportedAlias() && p12.execbuf.partialImportedAliasPages() == 0);
         CHECK(p12.client.close() == kIOReturnSuccess);
     }
 

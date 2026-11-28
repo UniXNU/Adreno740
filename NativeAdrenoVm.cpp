@@ -1287,6 +1287,10 @@ static bool extractWriteTarget(const NativeAdrenoMemory *memory,NativeAdrenoWrit
     *out={first_pa,mid_pa,last_pa,byte_len};
     return true;
 }
+bool NativeAdrenoVm::extractSurfaceTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out)
+{
+    return extractWriteTarget(memory,out);
+}
 bool NativeAdrenoVm::describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const
 {
     if(!attached_ || poisoned_ || !out)return false;
@@ -1310,7 +1314,7 @@ bool NativeAdrenoVm::collectWriteTargets(const NativeAdrenoSubmitManifest &resol
         const uint64_t first_pa=target.first_pa,mid_pa=target.mid_pa,last_pa=target.last_pa,byte_len=target.byte_len;
         bool dup=false;
         for(uint8_t k=0;k<count;++k) {
-            if(out[k].first_pa==first_pa && out[k].mid_pa==mid_pa && out[k].last_pa==last_pa) {dup=true;break;}
+            if(out[k].first_pa==first_pa && out[k].mid_pa==mid_pa && out[k].last_pa==last_pa && out[k].byte_len==byte_len) {dup=true;break;}
         }
         if(dup)continue;
         if(count>=max_out)return false;
