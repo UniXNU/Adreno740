@@ -447,19 +447,16 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
        (request->manifest_flags & ~NativeAdrenoManifestFlagKnownMask))
         return kIOReturnBadArgument;
     NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;
-    snap={};
+    memset(&snap,0,sizeof(snap));
     snap.has_manifest=(request->manifest_flags & NativeAdrenoManifestFlagHasManifest)!=0;
     snap.has_cpu_tags=has_cpu_tags;
     snap.reasons=(request->manifest_flags >> NativeAdrenoManifestReasonShift) & NativeAdrenoManifestReasonMask;
     snap.complete=snap.has_manifest && (request->manifest_flags & NativeAdrenoManifestFlagComplete)!=0 && snap.reasons==0;
     snap.seq=request->manifest_seq;
-    /* M4.9 (#767 Fix #3): Explicit wire layout discrimination by NativeAdrenoManifestFlagHasCpuTags:
+    /* M4.9 (#767 Fix #3 + #797 stack fix): Explicit wire layout discrimination by NativeAdrenoManifestFlagHasCpuTags:
      *   - set   : 40 x 24 B NativeAdrenoAbiSubmitAccess (with cpu_tag)
-     *   - clear : 60 x 16 B NativeAdrenoAbiSubmitAccessLegacy (cpu_tag = 0; copied via memcpy, zero UB) */
-    NativeAdrenoAbiSubmitAccessLegacy legacy_accesses[NativeAdrenoAbiMaxManifestLegacyAccesses];
-    if(!has_cpu_tags && request->access_count) {
-        memcpy(legacy_accesses,request->accesses,request->access_count*sizeof(NativeAdrenoAbiSubmitAccessLegacy));
-    }
+     *   - clear : 60 x 16 B NativeAdrenoAbiSubmitAccessLegacy (cpu_tag = 0; 16 B per-entry memcpy, zero stack array) */
+    const uint8_t *const raw_accesses=reinterpret_cast<const uint8_t *>(request->accesses);
     for(uint32_t i=0;i<request->access_count;++i) {
         uint64_t bo_handle=0,cpu_tag=0;
         uint32_t offset_pages=0,pages_and_flags=0;
@@ -467,7 +464,8 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
             const NativeAdrenoAbiSubmitAccess &a=request->accesses[i];
             bo_handle=a.handle;offset_pages=a.offset_pages;pages_and_flags=a.pages_and_flags;cpu_tag=a.cpu_tag;
         } else {
-            const NativeAdrenoAbiSubmitAccessLegacy &a=legacy_accesses[i];
+            NativeAdrenoAbiSubmitAccessLegacy a{};
+            memcpy(&a,raw_accesses+i*sizeof(a),sizeof(a));
             bo_handle=a.handle;offset_pages=a.offset_pages;pages_and_flags=a.pages_and_flags;cpu_tag=0;
         }
         const uint32_t pages=pages_and_flags & NativeAdrenoAccessPageCountMask;

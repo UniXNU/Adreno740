@@ -725,7 +725,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
     /* A process's address space that was taken out of use keeps every buffer it mapped (NativeAdrenoVm::failAt), so its job has
      * nothing to give back; the job ends here and the other processes go on. The kernel's own address space failing stops all. */
-    if(vm!=vm_ && vm->poisoned()) {++dropped_jobs_;native_adreno_recover_trace[0]=20;native_adreno_recover_trace[1]=dropped_jobs_;job={};return kIOReturnSuccess;}
+    if(vm!=vm_ && vm->poisoned()) {++dropped_jobs_;native_adreno_recover_trace[0]=20;native_adreno_recover_trace[1]=dropped_jobs_;job.reset();return kIOReturnSuccess;}
     for(size_t i=0;i<job.count;++i) {
         IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
         if(retired)status=retired;else ++stats_.references_retired;
@@ -750,7 +750,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
             native_adreno_tl_count=n+1;
         }
     }
-    job={};return kIOReturnSuccess;
+    job.reset();return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::detach()
 {
@@ -962,9 +962,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         if(!value)fence_issued_=base;
         /* A poisoned ring may already have consumed the WPTR write, so the
          * referenced buffers cannot be retired here. */
-        pending_manifest_={};
+        memset(&pending_manifest_,0,sizeof(pending_manifest_));
         if(target->poisoned()) {
-            *job=Job{};++stats_.poisoned_jobs;
+            job->reset();++stats_.poisoned_jobs;
             for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
             job->count=handle_count;job->queue=queue;job->active=true;job->vm_next=vm_->nextHandle();job->vm=vm;
             return poison();
@@ -989,7 +989,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->write_count=0;
     job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
     recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);
-    job->manifest=pending_manifest_;pending_manifest_={};
+    memcpy(&job->manifest,&pending_manifest_,sizeof(job->manifest));memset(&pending_manifest_,0,sizeof(pending_manifest_));
     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
     ++stats_.submissions;

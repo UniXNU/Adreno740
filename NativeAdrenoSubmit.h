@@ -5,6 +5,7 @@
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoGlobalImportIndex.h"
+#include <string.h>
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -122,7 +123,9 @@ private:
         NativeAdrenoWriteTarget writes[JobWriteMax]{};
         uint8_t write_count=0;
         bool writes_complete=false;   /* OPT-E1: true iff all GPU writes captured in writes[] */
+        void reset() { memset(this,0,sizeof(*this)); priority=-1; }
     };
+    static_assert(__is_trivially_copyable(Job), "Job::reset uses memset");
     /* The jobs, grown on demand; a job never moves. Iterates as Job &. */
     struct JobList {
         Job **items=nullptr;size_t count=0;
