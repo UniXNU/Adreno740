@@ -10,7 +10,7 @@ extern "C" volatile uint32_t native_adreno_trace_stage;
 /* gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
  * write-combine: no write-combined audit and no cache maintenance per submission. Effective only once the board proved IO coherence. */
 extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0;extern volatile uint32_t native_adreno_io_coherent;}
-static bool ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
+bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
 bool NativeAdrenoUserClient::systemWriteCombined() {return native_adreno_wc_enabled && !ownedCoherent();}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are this file's
  * checks, 10..19 NativeAdrenoMemory::importTask's. */
@@ -210,7 +210,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->input_bits=input_bits_;params->output_bits=output_bits_;
     params->flags=NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u)|
-        NativeAdrenoParamsSubmitManifest;params->max_bo_bytes=maxBoBytes();
+        NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed;params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
 /* Per client slot (4, the kernel's own client last): [0] live objects now, [1] their peak, [2] refused BoAllocs, [3] last refusal status,
@@ -258,7 +258,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         status=entry->memory.allocate((size_t)request->bytes,output_bits_,true,(size_t)request->bytes);
         if(!status && write_combined)status=entry->memory.makeWriteCombined();
     }
-    else status=entry->memory.allocateSystem((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined,offered_pages_);
+    else status=entry->memory.allocateSystem((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined,offered_pages_,ownedCoherent());
     if(status) {
         /* A failed allocation can leave quarantine behind; never reuse it. */
         clear(*entry);
@@ -412,6 +412,18 @@ IOReturn NativeAdrenoUserClient::setPriority(uint32_t foreground,uint32_t backgr
     }
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoUserClient::getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *request,
+    NativeAdrenoAbiSurfaceGenReply *reply)
+{
+    if(!request || !reply)return kIOReturnBadArgument;reply->gen=0;
+    if(!open_)return kIOReturnNotReady;
+    Entry *e=find(request->handle);
+    if(!e || !e->mapped_state || !e->memory.imported())return kIOReturnSuccess;
+    NativeAdrenoWriteTarget target{};
+    if(!vm_->describeSurfaceTarget(e->mapped,&target))return kIOReturnSuccess;
+    reply->gen=submit_->querySurfaceGen(target.first_pa,target.mid_pa,target.last_pa);
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
 {
@@ -429,6 +441,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
     NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;
     snap={};
     snap.has_manifest=(request->manifest_flags & NativeAdrenoManifestFlagHasManifest)!=0;
+    snap.has_cpu_tags=(request->manifest_flags & NativeAdrenoManifestFlagHasCpuTags)!=0;
     snap.reasons=(request->manifest_flags >> NativeAdrenoManifestReasonShift) & NativeAdrenoManifestReasonMask;
     snap.complete=snap.has_manifest && (request->manifest_flags & NativeAdrenoManifestFlagComplete)!=0 && snap.reasons==0;
     snap.seq=request->manifest_seq;
@@ -445,7 +458,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
             snap.reasons|=(1u<<8); /* kernel_invalid_handle */
             continue;
         }
-        snap.entries[snap.count++]={e->mapped,a.offset_pages,pages,acc};
+        snap.entries[snap.count++]={e->mapped,a.offset_pages,pages,acc,snap.has_cpu_tags?a.cpu_tag:0};
     }
     return submitInner(&request->base,&snap,reply,clock);
 }
@@ -555,6 +568,7 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
     case NativeAdrenoMethodBoFree:return sizeof(NativeAdrenoAbiBoFree);
     case NativeAdrenoMethodSubmit:return sizeof(NativeAdrenoAbiSubmit);
     case NativeAdrenoMethodSubmitManifest:return sizeof(NativeAdrenoAbiSubmitManifest);
+    case NativeAdrenoMethodGetSurfaceGen:return sizeof(NativeAdrenoAbiSurfaceGenQuery);
     case NativeAdrenoMethodSetMetadata:
     case NativeAdrenoMethodGetMetadata:return sizeof(NativeAdrenoAbiMetadata);
     case NativeAdrenoMethodCreateQueue:
@@ -574,6 +588,7 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
     case NativeAdrenoMethodBoFree:return 0;
     case NativeAdrenoMethodSubmit:
     case NativeAdrenoMethodSubmitManifest:return sizeof(NativeAdrenoAbiSubmitReply);
+    case NativeAdrenoMethodGetSurfaceGen:return sizeof(NativeAdrenoAbiSurfaceGenReply);
     case NativeAdrenoMethodWaitFence:return 0;
     case NativeAdrenoMethodGetTimestamp:return sizeof(NativeAdrenoAbiTimestamp);
     case NativeAdrenoMethodGetStatus:return sizeof(NativeAdrenoAbiStatus);
@@ -683,6 +698,14 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         memcpy(&request,input,sizeof(request));
         NativeAdrenoAbiSubmitReply reply{};
         status=submitManifest(&request,&reply,clock);
+        if(!status)memcpy(output,&reply,sizeof(reply));
+        break;
+    }
+    case NativeAdrenoMethodGetSurfaceGen: {
+        NativeAdrenoAbiSurfaceGenQuery request{};
+        memcpy(&request,input,sizeof(request));
+        NativeAdrenoAbiSurfaceGenReply reply{};
+        status=getSurfaceGen(&request,&reply);
         if(!status)memcpy(output,&reply,sizeof(reply));
         break;
     }

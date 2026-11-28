@@ -399,6 +399,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;rings_[0]=ring;ring_count_=1;attached_=true;stats_={};table_vm_=vm;
     resetDisplayProgress();
+    resetSurfaceGenTable();
     if(!native_adreno_tl && native_adreno_diag) {   /* the jobs' timeline is a diagnostic (diag=1) */
         const uint32_t cap=16384;
         volatile uint64_t (*memory)[8]=(volatile uint64_t (*)[8])IOMallocZero(sizeof(uint64_t)*8*cap);
@@ -732,6 +733,7 @@ IOReturn NativeAdrenoSubmit::detach()
     if(poisoned_ || outstanding())return kIOReturnBusy;
     if(!attached_)return kIOReturnNotReady;
     resetDisplayProgress();
+    resetSurfaceGenTable();
     attached_=false;vm_=nullptr;ring_=nullptr;return kIOReturnSuccess;
 }
 bool NativeAdrenoSubmit::queueOutstanding(uint64_t queue) const
@@ -879,7 +881,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     /* The coherence sample reads the first IB's word through a fresh uncached mapping before and after the publication: every 64th
      * submission only (two such mappings per submission were CPU time on every frame). */
     static uint32_t coherence_turn;
-    const bool sample=!(coherence_turn++&63);
+    const bool sample=auditsWanted() && !(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
     vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
     IOReturn status=vm_->publishMappedScoped(&pending_manifest_,is_ws);
@@ -961,6 +963,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->is_ws=is_ws;
     job->write_count=0;
     job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
+    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);
     job->manifest=pending_manifest_;pending_manifest_={};
     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
@@ -1442,10 +1445,72 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     ++stats_.restarts;
     ++recovery_epoch_;
+    bumpSurfaceGenOverflow();
     checkDisplayWatch(true);
     return kIOReturnSuccess;
 }
 
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
-    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;checkDisplayWatch(true);}
+    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;bumpSurfaceGenOverflow();checkDisplayWatch(true);}
+}
+
+void NativeAdrenoSubmit::resetSurfaceGenTable()
+{
+    memset(surface_gen_,0,sizeof(surface_gen_));
+    surface_gen_overflow_=1;
+    surface_gen_lru_=0;
+}
+
+void NativeAdrenoSubmit::bumpSurfaceGenOverflow()
+{
+    if(++surface_gen_overflow_==0)surface_gen_overflow_=1;
+}
+
+void NativeAdrenoSubmit::recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete)
+{
+    if(!complete) {
+        bumpSurfaceGenOverflow();
+        return;
+    }
+    for(uint8_t i=0;i<count;++i) {
+        const NativeAdrenoWriteTarget &w=writes[i];
+        if(!w.first_pa && !w.mid_pa && !w.last_pa)continue;
+        uint32_t free_idx=SurfaceGenSlots;
+        uint32_t oldest_idx=0;
+        uint32_t oldest_lru=UINT32_MAX;
+        bool matched=false;
+        for(uint32_t s=0;s<SurfaceGenSlots;++s) {
+            SurfaceGenEntry &e=surface_gen_[s];
+            if(e.gen!=0 && e.first_pa==w.first_pa && e.mid_pa==w.mid_pa && e.last_pa==w.last_pa) {
+                if(++e.gen==0) {e.gen=1;bumpSurfaceGenOverflow();}
+                e.lru=++surface_gen_lru_;
+                matched=true;
+                break;
+            }
+            if(e.gen==0) {
+                if(free_idx==SurfaceGenSlots)free_idx=s;
+            } else if(e.lru<oldest_lru) {
+                oldest_lru=e.lru;
+                oldest_idx=s;
+            }
+        }
+        if(matched)continue;
+        if(free_idx<SurfaceGenSlots) {
+            surface_gen_[free_idx]={w.first_pa,w.mid_pa,w.last_pa,1u,++surface_gen_lru_};
+        } else {
+            bumpSurfaceGenOverflow();
+            surface_gen_[oldest_idx]={w.first_pa,w.mid_pa,w.last_pa,1u,++surface_gen_lru_};
+        }
+    }
+}
+
+uint64_t NativeAdrenoSubmit::querySurfaceGen(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa) const
+{
+    if(!attached_ || poisoned_ || (!first_pa && !mid_pa && !last_pa))return 0;
+    for(uint32_t s=0;s<SurfaceGenSlots;++s) {
+        const SurfaceGenEntry &e=surface_gen_[s];
+        if(e.gen!=0 && e.first_pa==first_pa && e.mid_pa==mid_pa && e.last_pa==last_pa)
+            return ((uint64_t)surface_gen_overflow_<<32)|(uint64_t)e.gen;
+    }
+    return ((uint64_t)surface_gen_overflow_<<32);
 }

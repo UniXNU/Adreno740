@@ -12,12 +12,13 @@ extern "C" volatile uint32_t native_adreno_io_coherent;
 extern "C" volatile uint32_t native_adreno_coherent_skips[4];
 extern "C" volatile uint32_t native_adreno_maint_all;
 extern "C" volatile uint32_t native_adreno_maint_scoped;
-extern "C" volatile uint64_t native_adreno_obs3_stats[2][24];
+extern "C" volatile uint32_t native_adreno_impw_seed_skip;
+extern "C" volatile uint64_t native_adreno_obs3_stats[2][26];
 extern "C" volatile uint64_t native_adreno_maint_kind[8][3];
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
-static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 16, "SubmitAccess must be 16 B");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 24, "SubmitAccess must be 24 B");
 static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080, "SubmitManifest must be 4080 B");
 static_assert(8 + sizeof(NativeAdrenoAbiSubmitManifest) <= 4096, "SubmitManifest + 8B tunnel <= 4096 B inline");
 
@@ -124,7 +125,7 @@ static void smmuReset(void)
 static void resetObs3Stats()
 {
     for (unsigned s = 0; s < 2; ++s)
-        for (unsigned i = 0; i < 24; ++i)
+        for (unsigned i = 0; i < 26; ++i)
             native_adreno_obs3_stats[s][i] = 0;
 }
 
@@ -191,6 +192,7 @@ int main()
     NativeAdrenoAbiParams params{};
     CHECK(p.client.query(&params) == kIOReturnSuccess);
     CHECK((params.flags & NativeAdrenoParamsSubmitManifest) != 0);
+    CHECK((params.flags & NativeAdrenoParamsSubmitManifestSeed) != 0);
 
     /* Allocate 1 IB BO (4 KiB) + 3 writable imported BOs: A (16 KiB), B (32 KiB), C (64 KiB). */
     NativeAdrenoAbiBoAlloc ib_alloc{4096, 12, 0};
@@ -240,8 +242,8 @@ int main()
     man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
     man.access_count = 2;
     man.manifest_seq = 42;
-    man.accesses[0] = {boA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead)};  /* 8 KiB RO inside 16 KiB BO A */
-    man.accesses[1] = {boB, 0, makePagesFlags(4, NativeAdrenoAccessFlagWrite)}; /* 16 KiB W inside 32 KiB BO B */
+    man.accesses[0] = {boA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};  /* 8 KiB RO inside 16 KiB BO A */
+    man.accesses[1] = {boB, 0, makePagesFlags(4, NativeAdrenoAccessFlagWrite), 0}; /* 16 KiB W inside 32 KiB BO B */
 
     const uint64_t phys_before_m19 = gPhysMaintCalls;
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
@@ -278,7 +280,7 @@ int main()
     man.base = leg;
     man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
     man.access_count = 1;
-    man.accesses[0] = {boD, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+    man.accesses[0] = {boD, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
     CHECK(rep.fence == 3);
     fencemem[1] = 3;
@@ -296,7 +298,7 @@ int main()
     man.base = leg;
     man.manifest_flags = NativeAdrenoManifestFlagHasManifest | ((1u << 0) << NativeAdrenoManifestReasonShift) | ((1u << 4) << NativeAdrenoManifestReasonShift);
     man.access_count = 1;
-    man.accesses[0] = {boA, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead)};
+    man.accesses[0] = {boA, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
     fencemem[1] = 4;
     CHECK(p.execbuf.retireCompleted() == kIOReturnSuccess);
@@ -315,7 +317,7 @@ int main()
     man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
                          ((1u << 2) << NativeAdrenoManifestReasonShift);
     man.access_count = 1;
-    man.accesses[0] = {boA, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead)};
+    man.accesses[0] = {boA, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
     fencemem[1] = rep.fence;
     CHECK(p.execbuf.retireCompleted() == kIOReturnSuccess);
@@ -329,7 +331,7 @@ int main()
     man.base = leg;
     man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
     man.access_count = 1;
-    man.accesses[0] = {0xdeadbeefULL, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead)};
+    man.accesses[0] = {0xdeadbeefULL, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
     CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
     fencemem[1] = rep.fence;
     CHECK(p.execbuf.retireCompleted() == kIOReturnSuccess);
@@ -369,7 +371,7 @@ int main()
     man.base.buffers[0] = {ib2.handle, 0x800000, 256};
     man.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
     man.access_count = 1;
-    man.accesses[0] = {boF, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead)};
+    man.accesses[0] = {boF, 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), 0};
     CHECK(p2.client.dispatch(NativeAdrenoMethodSubmitManifest, &man, sizeof(man), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
     fencemem[1] = rep.fence;
     CHECK(p2.execbuf.retireCompleted() == kIOReturnSuccess);
@@ -438,9 +440,9 @@ int main()
         sman.base.buffers[0] = {ib3.handle, 0x800000, 256};
         sman.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
         sman.access_count = 3;
-        sman.accesses[0] = {sA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead)};
-        sman.accesses[1] = {sB, 2, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
-        sman.accesses[2] = {sD, 0, makePagesFlags(2, NativeAdrenoAccessFlagWrite)};
+        sman.accesses[0] = {sA, 1, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};
+        sman.accesses[1] = {sB, 2, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
+        sman.accesses[2] = {sD, 0, makePagesFlags(2, NativeAdrenoAccessFlagWrite), 0};
 
         gPhysLog.clear(); gOwnedLog.clear();
         CHECK(p3.client.dispatch(NativeAdrenoMethodSubmitManifest, &sman, sizeof(sman), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
@@ -614,10 +616,10 @@ int main()
         m10.base.buffers[0] = {ib10.handle, 0x800000, 256};
         m10.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
         m10.access_count = 4;
-        m10.accesses[0] = {bo70[3],  0, makePagesFlags(2, NativeAdrenoAccessFlagRead)};                               /* 8 KiB RO */
-        m10.accesses[1] = {bo70[17], 4, makePagesFlags(2, NativeAdrenoAccessFlagRead)};                               /* 8 KiB RO */
-        m10.accesses[2] = {bo70[42], 2, makePagesFlags(3, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)}; /* 12 KiB RW */
-        m10.accesses[3] = {bo70[69], 8, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};                              /* 12 KiB W */
+        m10.accesses[0] = {bo70[3],  0, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};                               /* 8 KiB RO */
+        m10.accesses[1] = {bo70[17], 4, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};                               /* 8 KiB RO */
+        m10.accesses[2] = {bo70[42], 2, makePagesFlags(3, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0}; /* 12 KiB RW */
+        m10.accesses[3] = {bo70[69], 8, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};                              /* 12 KiB W */
 
         gPhysLog.clear(); gOwnedLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
@@ -653,7 +655,7 @@ int main()
 
         /* Step 1: 2-way (b1, b2) */
         m10.access_count = 1;
-        m10.accesses[0] = {b1, 0, makePagesFlags(2, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        m10.accesses[0] = {b1, 0, makePagesFlags(2, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
         gPhysLog.clear(); gOwnedLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][18] >= 1);
@@ -666,7 +668,7 @@ int main()
         /* Step 2: 3-way (b1, b2, b3) */
         fixture.next_physical = physAlias;
         const uint64_t b3 = importWritable(p10, 0x30020000ULL, 16384, 0x920000);
-        m10.accesses[0] = {b1, 0, makePagesFlags(1, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        m10.accesses[0] = {b1, 0, makePagesFlags(1, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
         gPhysLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         b10b_bytes = 0;
@@ -677,7 +679,7 @@ int main()
 
         /* Step 3: unmap b1 (sets owner_slot = kSlotUnknown, count = 2); b2 <-> b3 edge MUST remain live! */
         { NativeAdrenoAbiBoFree fr{b1}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
-        m10.accesses[0] = {b2, 1, makePagesFlags(1, NativeAdrenoAccessFlagWrite)};
+        m10.accesses[0] = {b2, 1, makePagesFlags(1, NativeAdrenoAccessFlagWrite), 0};
         gPhysLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         b10b_bytes = 0;
@@ -690,7 +692,7 @@ int main()
         { NativeAdrenoAbiBoFree fr{b2}; CHECK(p10.client.freeBo(&fr) == kIOReturnSuccess); }
         fixture.next_physical = physAlias;
         const uint64_t b4 = importWritable(p10, 0x30030000ULL, 16384, 0x930000);
-        m10.accesses[0] = {b4, 2, makePagesFlags(2, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        m10.accesses[0] = {b4, 2, makePagesFlags(2, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
         gPhysLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         unsigned wrong10 = 0;
@@ -711,7 +713,7 @@ int main()
         fixture.next_physical = physBig + 60ULL * 8192ULL; /* bigB[0..12) aliases bigA[60..72) */
         const uint64_t bigB = importWritable(p10, 0x32000000ULL, 72ULL * 4096ULL, 0xA00000);
         m10.access_count = 1;
-        m10.accesses[0] = {bigA, 62, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        m10.accesses[0] = {bigA, 62, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
         gPhysLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][9] == 0);
@@ -740,7 +742,7 @@ int main()
         const uint64_t selfBo = importWritable(p10, 0x33000000ULL, 16384, 0xB00000);
         fixture.self_alias_imports = false;
         m10.access_count = 1;
-        m10.accesses[0] = {selfBo, 0, makePagesFlags(1, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite)};
+        m10.accesses[0] = {selfBo, 0, makePagesFlags(1, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), 0};
         gPhysLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][9] == 0);
@@ -762,7 +764,7 @@ int main()
                                             4096ULL, 0xC00000ULL + (uint64_t)i * 0x1000ULL));
         }
         m10.access_count = 1;
-        m10.accesses[0] = {satBos[0], 0, makePagesFlags(1, NativeAdrenoAccessFlagRead)};
+        m10.accesses[0] = {satBos[0], 0, makePagesFlags(1, NativeAdrenoAccessFlagRead), 0};
         gPhysLog.clear(); gOwnedLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         CHECK(native_adreno_obs3_stats[0][2] == 0); /* degraded -> incomplete */
@@ -781,7 +783,7 @@ int main()
         resetObs3Stats();
         const uint64_t cleanBo = importWritable(p10, 0x35000000ULL, 16384, 0xE00000);
         m10.access_count = 1;
-        m10.accesses[0] = {cleanBo, 0, makePagesFlags(2, NativeAdrenoAccessFlagRead)};
+        m10.accesses[0] = {cleanBo, 0, makePagesFlags(2, NativeAdrenoAccessFlagRead), 0};
         gPhysLog.clear();
         CHECK(p10.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10, sizeof(m10), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         CHECK(native_adreno_obs3_stats[0][2] == 1 && native_adreno_obs3_stats[0][9] == 0);
@@ -854,7 +856,7 @@ int main()
         mApp.base.buffers[0] = {ib11.handle, 0x800000, 16};
         mApp.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
         mApp.manifest_seq = 1; mApp.access_count = 1;
-        mApp.accesses[0] = {appB, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};
+        mApp.accesses[0] = {appB, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};
         NativeAdrenoAbiSubmitReply repApp{};
         CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess); /* low -> ring 1 */
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mApp, sizeof(mApp), &repApp, sizeof(repApp), &ringclock) == kIOReturnSuccess);
@@ -866,7 +868,7 @@ int main()
         mWs.base.buffers[0] = {ib11.handle, 0x800000, 16};
         mWs.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
         mWs.manifest_seq = 2; mWs.access_count = 1;
-        mWs.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};
+        mWs.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};
         NativeAdrenoAbiSubmitReply repWs{};
         CHECK(p11.client.setPriority(0, 0) == kIOReturnSuccess); /* high -> ring 0 */
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repWs, sizeof(repWs), &ringclock) == kIOReturnSuccess);
@@ -890,7 +892,7 @@ int main()
 
         /* 11c: Cross-ring write to surfS on ring=1 (matched via last_pa too) -> must capture surf_target[1]! */
         mApp.manifest_seq = 3;
-        mApp.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite)};
+        mApp.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};
         NativeAdrenoAbiSubmitReply repCross{};
         CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mApp, sizeof(mApp), &repCross, sizeof(repCross), &ringclock) == kIOReturnSuccess);
@@ -923,6 +925,233 @@ int main()
         CHECK(p11.client.close() == kIOReturnSuccess);
     }
 
-    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d + OPT-E1 surface fence 11a..11d)\n");
+    /* ===== Test 12: M4.8 P0-B1 gpu-impw-seed-skip (cases 1..9) + Test 13: 3D-4 SurfaceGenTable ===== */
+    {
+        Path p12{};
+        initPath(p12, 0); /* stats_slot=0 (WindowServer) */
+        native_adreno_maint_scoped = 1;
+        native_adreno_impw_seed_skip = 1;
+        resetObs3Stats();
+        NativeAdrenoAbiQueueReply q12{};
+        CHECK(p12.client.createQueue(&q12) == kIOReturnSuccess);
+        NativeAdrenoAbiBoAlloc ib_a{4096, 12, 0};
+        NativeAdrenoAbiBoAllocReply ib12{};
+        CHECK(p12.client.allocBo(&ib_a, &ib12) == kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ib_m{ib12.handle, 0x800000, 3, 0, 2, 0};
+        NativeAdrenoAbiBoMapReply ib_mr{};
+        CHECK(p12.client.mapBo(&ib_m, &ib_mr) == kIOReturnSuccess);
+
+        const uint64_t physS1 = fixture.next_physical;
+        const uint64_t boS1 = importWritable(p12, 0x30000000, 65536, 0x900000);
+        const uint64_t boS2 = importWritable(p12, 0x31000000, 16384, 0x920000);
+        auto makeSeedMan = [&](uint32_t seq, uint64_t h, uint32_t off_p, uint32_t cnt_p, uint32_t acc_bits, uint64_t cpu_tag) {
+            NativeAdrenoAbiSubmitManifest m{};
+            m.base.queue = q12.queue; m.base.buffer_count = 1;
+            m.base.buffers[0] = {ib12.handle, 0x800000, 16};
+            m.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
+            m.manifest_seq = seq; m.access_count = 1;
+            m.accesses[0] = {h, off_p, cnt_p | acc_bits, cpu_tag};
+            return m;
+        };
+        const uint64_t tag1 = (1ULL << 63) | 100ULL;
+        const uint64_t tag2 = (1ULL << 63) | 101ULL;
+        NativeAdrenoAbiSubmitReply rep{};
+
+        /* 12.1: First submit after map() ALWAYS cleans (last_cleaned_cpu_tag == 0). */
+        uint64_t prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m1 = makeSeedMan(1, boS1, 0, 8, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m1, sizeof(m1), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        CHECK(native_adreno_obs3_stats[0][24] == 0);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.2: Second submit same cpu_tag + covered sub-range [2,6) READ -> SKIPS in mode=1! */
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m2 = makeSeedMan(2, boS1, 2, 4, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m2, sizeof(m2), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls);
+        CHECK(native_adreno_obs3_stats[0][24] == 1 && native_adreno_obs3_stats[0][25] == 16);
+        CHECK(native_adreno_obs3_stats[1][24] == 1 && native_adreno_obs3_stats[1][25] == 16);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.3a: Touching extension [8,12) -> cleans, merges to [0,12); then [0,12) skips! */
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m3a = makeSeedMan(3, boS1, 8, 4, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m3a, sizeof(m3a), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m3b = makeSeedMan(4, boS1, 0, 12, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m3b, sizeof(m3b), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.3b: Disjoint gap [14,16) -> cleans and replaces [14,16) (must NOT over-claim [12,14) gap!). */
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m3c = makeSeedMan(5, boS1, 14, 2, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m3c, sizeof(m3c), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m3d = makeSeedMan(6, boS1, 12, 2, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m3d, sizeof(m3d), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.4: Same cpu_tag + WRITE: cleans in mode=1, skips WorkSubmit in mode=2, WorkComplete ALWAYS runs! */
+        auto m4a = makeSeedMan(7, boS1, 0, 16, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m4a, sizeof(m4a), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m4w = makeSeedMan(8, boS1, 0, 16, NativeAdrenoAccessFlagWrite, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m4w, sizeof(m4w), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        uint64_t compKibBefore = native_adreno_obs3_stats[0][17];
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][17] == compKibBefore + 64);
+
+        native_adreno_impw_seed_skip = 2;
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        compKibBefore = native_adreno_obs3_stats[0][17];
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m4w, sizeof(m4w), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][17] == compKibBefore + 64);
+        native_adreno_impw_seed_skip = 1;
+
+        /* 12.5: New cpu_tag (seed or cpu_write_gen bump) ALWAYS cleans. */
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m5 = makeSeedMan(9, boS1, 0, 16, NativeAdrenoAccessFlagRead, tag2);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m5, sizeof(m5), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.6: cpu_tag == 0 (non-IOSurface no-copy) NEVER skips. */
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        auto m6 = makeSeedMan(10, boS1, 0, 16, NativeAdrenoAccessFlagRead, 0);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m6, sizeof(m6), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.7: AliasEdge peer propagates with cpu_tag = 0 -> ALWAYS cleans peer. */
+        auto m7prime = makeSeedMan(11, boS1, 0, 16, NativeAdrenoAccessFlagRead, tag2);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7prime, sizeof(m7prime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        const uint64_t savedPhys12 = fixture.next_physical;
+        fixture.next_physical = physS1;
+        const uint64_t boS1Alias = importWritable(p12, 0x30000000, 65536, 0x940000);
+        fixture.next_physical = savedPhys12;
+        auto m7aliasPrime = makeSeedMan(12, boS1Alias, 0, 16, NativeAdrenoAccessFlagRead, tag2);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7aliasPrime, sizeof(m7aliasPrime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7prime, sizeof(m7prime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] >= prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        NativeAdrenoAbiBoFree frAlias{boS1Alias};
+        CHECK(p12.client.freeBo(&frAlias) == kIOReturnSuccess);
+
+        /* 12.8: Incomplete fallback (!complete) resets last_cleaned_cpu_tag = 0. */
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7prime, sizeof(m7prime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        NativeAdrenoAbiSubmit mInc12{};
+        mInc12.queue = q12.queue; mInc12.buffer_count = 1; mInc12.buffers[0] = {ib12.handle, 0x800000, 16};
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmit, &mInc12, sizeof(mInc12), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7prime, sizeof(m7prime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* 12.9: gpu-impw-seed-skip=0 kill-switch disables skipping completely. */
+        native_adreno_impw_seed_skip = 0;
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7prime, sizeof(m7prime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        native_adreno_impw_seed_skip = 1;
+
+        /* ===== Test 13: M4.8 3D-4 SurfaceGenTable + NativeAdrenoMethodGetSurfaceGen (20) ===== */
+        auto queryGen = [&](uint64_t handle) {
+            NativeAdrenoAbiSurfaceGenQuery q{handle};
+            NativeAdrenoAbiSurfaceGenReply r{};
+            CHECK(p12.client.dispatch(NativeAdrenoMethodGetSurfaceGen, &q, sizeof(q), &r, sizeof(r), &ringclock) == kIOReturnSuccess);
+            return r.gen;
+        };
+        CHECK(queryGen(ib12.handle) == 0);
+        const uint64_t gS2_0 = queryGen(boS2);
+        CHECK(gS2_0 != 0 && (gS2_0 & 0xffffffffULL) == 0);
+        auto mReadS2 = makeSeedMan(20, boS2, 0, 4, NativeAdrenoAccessFlagRead, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &mReadS2, sizeof(mReadS2), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(queryGen(boS2) == gS2_0);
+        const uint64_t gS1_before = queryGen(boS1);
+        auto mWriteS2 = makeSeedMan(21, boS2, 0, 4, NativeAdrenoAccessFlagWrite, tag1);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWriteS2, sizeof(mWriteS2), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        const uint64_t gS2_1 = queryGen(boS2);
+        CHECK(gS2_1 == gS2_0 + 1);
+        CHECK(queryGen(boS1) == gS1_before);
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmit, &mInc12, sizeof(mInc12), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        const uint64_t gS2_2 = queryGen(boS2);
+        CHECK((gS2_2 >> 32) == (gS2_1 >> 32) + 1 && (gS2_2 & 0xffffffffULL) == (gS2_1 & 0xffffffffULL));
+
+        /* ===== Test 14: M4.8 Wave 2 R1-1 (coherent alloc skip) + R1-2 (unmap acquire skip) ===== */
+        /* 14.1 R1-1: prepareSystem & allocateSystem skip zero-fill clean when coherent=true. */
+        {
+            const unsigned physBefore = gPhysMaintCalls;
+            NativeAdrenoSystemPages sp{};
+            CHECK(NativeAdrenoMemory::prepareSystem(16384, false, &sp, 0, true) == kIOReturnSuccess);
+            CHECK(gPhysMaintCalls == physBefore && !sp.cleaned);
+            NativeAdrenoMemory cohMem;
+            CHECK(cohMem.allocateSystem(16384, 40, 16384, false, &sp, true) == kIOReturnSuccess);
+            CHECK(gPhysMaintCalls == physBefore);
+            CHECK(cohMem.release() == kIOReturnSuccess);
+            /* Non-coherent default still cleans! */
+            NativeAdrenoSystemPages sp2{};
+            CHECK(NativeAdrenoMemory::prepareSystem(16384, false, &sp2, 0, false) == kIOReturnSuccess);
+            CHECK(gPhysMaintCalls == physBefore + 1 && sp2.cleaned);
+            NativeAdrenoMemory::discardSystem(&sp2);
+        }
+
+        /* 14.2 R1-2: impw BOs that were never GPU-written OR whose GPU writes retired skip unmap dc civac. */
+        {
+            const uint64_t boRo = importWritable(p12, 0x35000000, 16384, 0x960000);
+            auto mRo = makeSeedMan(22, boRo, 0, 4, NativeAdrenoAccessFlagRead, tag1);
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &mRo, sizeof(mRo), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+            fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+            gPhysLog.clear();
+            NativeAdrenoAbiBoFree frRo{boRo};
+            CHECK(p12.client.freeBo(&frRo) == kIOReturnSuccess);
+            CHECK(gPhysLog.empty()); /* 0 dc civac on unmap of READ-only impw BO */
+
+            /* GPU-written impw BO whose job retired via acquireImportedScoped also skips unmap dc civac. */
+            gPhysLog.clear();
+            NativeAdrenoAbiBoFree frS2{boS2};
+            CHECK(p12.client.freeBo(&frS2) == kIOReturnSuccess);
+            CHECK(gPhysLog.empty());
+
+            /* GPU-written impw BO unmapped while job is STILL unacquired (fail-safe) STILL runs dc civac! */
+            const uint64_t boUnacq = importWritable(p12, 0x36000000, 16384, 0x970000);
+            auto mW = makeSeedMan(23, boUnacq, 0, 4, NativeAdrenoAccessFlagWrite, tag1);
+            CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &mW, sizeof(mW), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+            gPhysLog.clear();
+            NativeAdrenoAbiBoFree frUnacq{boUnacq};
+            CHECK(p12.client.freeBo(&frUnacq) == kIOReturnSuccess);
+            CHECK(!gPhysLog.empty());
+            fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        }
+
+        NativeAdrenoAbiQueue cq12{q12.queue};
+        CHECK(p12.client.closeQueue(&cq12) == kIOReturnSuccess);
+        for (uint64_t h : {ib12.handle, boS1}) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p12.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+        CHECK(p12.client.close() == kIOReturnSuccess);
+    }
+
+    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d + OPT-E1 surface fence 11a..11d + M4.8 P0-B1 12.1..12.9 + 3D-4 SurfaceGenTable 13 + Wave2 R1-1/R1-2 14)\n");
     return 0;
 }

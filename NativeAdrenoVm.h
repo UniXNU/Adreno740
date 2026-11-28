@@ -67,24 +67,31 @@ extern "C" volatile uint32_t native_adreno_sync_audit[6];
 extern "C" volatile uint32_t native_adreno_maint_all;
 /* OPT-A1: gpu-maint-scoped=0/1 (read at first use; ~0 until then; default 1 after #678/#681 KEEP; overridden by gpu-maint-scoped=0 or gpu-maint-all=1). */
 extern "C" volatile uint32_t native_adreno_maint_scoped;
-/* OBS-3 submit manifest stats & OPT-A1 scoped maintenance skip counters.
+/* M4.8 P0-B1: gpu-impw-seed-skip=0/1/2 (~0 until first use; default 1: skip WorkSubmit dc cvac on READ-only
+ * impw entries with matching cpu_tag and covered page range; 2: also skip WRITE WorkSubmit clean; 0: off).
+ * WorkComplete acquireImportedScoped (dc civac) is never skipped in any mode. */
+extern "C" volatile uint32_t native_adreno_impw_seed_skip;
+/* OBS-3 submit manifest stats & OPT-A1 / P0-B1 scoped maintenance skip counters.
  * [0] = all processes, [1] = render server (WindowServer, stats_slot_ == 0).
  * Slots: 0 total, 1 with_manifest, 2 complete, 3 no_man, 4 unbound, 5 dgc, 6 heap,
  *        7 unres, 8 trunc, 9 alias_uncertain, 10 chunk_split, 11 inv_handle,
  *        12 actual_sub_kib, 13 scoped_sub_kib, 14 scoped_wholebo_kib, 15 scoped_ro_clean_kib,
  *        16 actual_comp_kib, 17 scoped_comp_kib, 18 alias_merged,
  *        19 max_accesses_seen, 20 max_care_impw_seen, 21 ws_pid,
- *        22 opt_a1_submit_skipped, 23 opt_a1_complete_skipped. */
-extern "C" volatile uint64_t native_adreno_obs3_stats[2][24];
+ *        22 opt_a1_submit_skipped, 23 opt_a1_complete_skipped,
+ *        24 p0b1_seed_skip_calls, 25 p0b1_seed_skip_kib. */
+extern "C" volatile uint64_t native_adreno_obs3_stats[2][26];
 struct NativeAdrenoManifestEntry {
     uint64_t vm_handle;
     uint32_t offset_pages;
     uint32_t page_count;
     uint8_t  access; /* bit0 READ, bit1 WRITE */
+    uint64_t cpu_tag; /* M4.8 P0-B1: 0 = untracked/no-skip */
 };
 struct NativeAdrenoSubmitManifest {
     bool     has_manifest;
     bool     complete;
+    bool     has_cpu_tags;
     uint32_t reasons; /* bits 0..7 wire reasons, bit 8 kernel_invalid_handle */
     uint32_t count;
     uint64_t seq;
@@ -110,6 +117,9 @@ class NativeAdrenoVm final {
         uint8_t alias_flags=0;      /* AliasSelf | AliasOwned */
         uint32_t alias_peers=0;     /* incident count in alias_edges_ */
         uint64_t phys_min=0,phys_max=0; /* [min physical, max physical+bytes) of mapped spans */
+        uint64_t last_cleaned_cpu_tag=0; /* M4.8 P0-B1: last cpu_tag cleaned by publishForDevice */
+        uint32_t cleaned_lo_page=0,cleaned_hi_page=0; /* half-open 4 KiB page range [lo, hi) cleaned for tag */
+        uint32_t gpu_write_jobs=0; /* M4.8 R1-2: submitted GPU-write jobs not yet retired via acquireImported* */
     };
     /* What the passes owe a mapping in the current mode: cleaning before a submission, invalidating after a completion, a look at
      * its pages' write-combined attribute; and how the counters took it (coherent at a submission, and at a completion). */
@@ -123,6 +133,7 @@ class NativeAdrenoVm final {
     size_t care_count_=0;
     size_t kind_count_[NativeAdrenoKindCount]{},kind_work_[NativeAdrenoKindCount]{};   /* mapped objects by kind, and those with WorkSubmit */
     size_t submit_skips_=0,complete_skips_=0;   /* the mappings a submission and a completion leave alone as coherent */
+    size_t reassert_count_=0;   /* M4.8 R1-3: live mappings with WorkReassert in care_ */
     uint32_t mode_=UINT32_MAX;
     uint32_t mode() const;
     void sync();
@@ -238,6 +249,8 @@ public:
      * caller conservatively falls back to global fence synchronization for this job. */
     bool collectWriteTargets(const NativeAdrenoSubmitManifest &resolved,
                              NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const;
+    /* M4.8 3D-4: extract physical page identity for a live imported mapping handle. */
+    bool describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const;
     /* Diagnostic, never a proof of coherence: the 32-bit word at a mapped GPU address as the kernel's cacheable alias reads it
      * and, when the board installed native_adreno_dram_read32, as DRAM reads it through an uncached mapping (else ~0). */
     IOReturn sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const;

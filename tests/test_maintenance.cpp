@@ -201,7 +201,8 @@ int main()
             native_adreno_maint_kind[NativeAdrenoKindSystemWc][2]==a.kind[NativeAdrenoKindSystemWc][2]+300 &&
             native_adreno_maint_kind[NativeAdrenoKindDriver][2]==a.kind[NativeAdrenoKindDriver][2]+1);
         uint32_t reset=0;
-        CHECK(s.vm.reassertWriteCombined(&reset)==kIOReturnSuccess && native_adreno_maint_walk[6]==a.walk[6]+3);
+        /* M4.8 R1-3: zero WorkReassert mappings -> O(1) skip (0 walk visits). */
+        CHECK(s.vm.reassertWriteCombined(&reset)==kIOReturnSuccess && native_adreno_maint_walk[6]==a.walk[6]);
         CHECK(s.vm.acquireImported()==kIOReturnSuccess && native_adreno_maint_walk[4]==a.walk[4]+3);
         CHECK(s.vm.unmap(p[1])==kIOReturnSuccess && plain[1].release()==kIOReturnSuccess);
         Counters b;

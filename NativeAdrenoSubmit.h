@@ -169,6 +169,20 @@ private:
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0,recovery_epoch_=0;
+    /* M4.8 3D-4: 256-slot zero-heap GPU write generation table keyed by {first_pa, mid_pa, last_pa}.
+     * overflow_gen starts at 1 and increments on slot eviction, incomplete fallback submit, or recovery/reset. */
+    enum : uint32_t { SurfaceGenSlots = 256 };
+    struct SurfaceGenEntry {
+        uint64_t first_pa=0,mid_pa=0,last_pa=0;
+        uint32_t gen=0;
+        uint32_t lru=0;
+    };
+    SurfaceGenEntry surface_gen_[SurfaceGenSlots]{};
+    uint32_t surface_gen_overflow_=1;
+    uint32_t surface_gen_lru_=0;
+    void resetSurfaceGenTable();
+    void bumpSurfaceGenOverflow();
+    void recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete);
     uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_nudges_=0;
     uint32_t dropped_jobs_=0;   /* jobs ended without retiring: their process's address space was out of use */
     void markPreemptDead(uint32_t reason);
@@ -303,6 +317,8 @@ public:
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */
     IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *,uint32_t fault_status=0);
+    /* M4.8 3D-4: query monotonic GPU write generation ((overflow_gen << 32) | entry_gen); 0 if invalid. */
+    uint64_t querySurfaceGen(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa) const;
     bool poisoned() const {return poisoned_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}

@@ -933,7 +933,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             limited=mach_absolute_time();
             /* Pool pages when the board registered some (zero-filled here), else the VM's. */
             if(!request.contiguous && request.bytes && !(request.bytes&4095) && request.bytes<=limit)
-                (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&pages,bits);
+                (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&pages,bits,
+                    NativeAdrenoUserClient::ownedCoherent());
             offered=pages.held();pooled=pages.grant!=nullptr;made=pages.made;wired=pages.wired;cleaned=pages.cleaned;
             prepared=mach_absolute_time();
         }

@@ -124,6 +124,7 @@ public:
      * and free once the lock is let go (null: freed under it). */
     void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
     /* What prepareSystem needs before the lock: whether this client's BOs are write-combined, and its largest BO. */
+    static bool ownedCoherent();
     static bool systemWriteCombined();
     uint64_t boLimit() const {return maxBoBytes();}
     /* The physical address width the client's GPU tables take: pool pages prepared before the lock lie below it. */
@@ -140,6 +141,7 @@ public:
         const NativeAdrenoRingClock *);
     IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
+    IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
 private:
     IOReturn submitInner(const NativeAdrenoAbiSubmit *,const NativeAdrenoSubmitManifest *,
         NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);

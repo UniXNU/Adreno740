@@ -140,10 +140,10 @@ int main()
         static_cast<volatile uint32_t *>(p.object.mapping())[0]=0x70970001u;
         const unsigned cache_calls=fixture.cache_calls;
         mmio[(CB+0x618)/4]=0xffffffffu;
+        /* M4.8 R1-5b: default gpu-audit=0 skips coherence sampleWord() uncached mappings. */
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
         CHECK(fixture.cache_calls==cache_calls+1 && mmio[(CB+0x618)/4]==0xffffffffu);
-        CHECK(native_adreno_coherence[0]==1 && native_adreno_coherence[1]==0x70970001u &&
-            native_adreno_coherence[2]==~0u && native_adreno_coherence[3]==~0u);   /* no board DRAM reader installed */
+        CHECK(native_adreno_coherence[0]==0);
         CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==11+4+31);
         CHECK((ringmem[11]>>16&0x7fu)==0x3f && (ringmem[11]&0x3fffu)==3);
         CHECK(ringmem[12]==0x800000 && ringmem[13]==0 && ringmem[14]==1024);
@@ -159,10 +159,17 @@ int main()
         CHECK(p.object.deviceReferences()==1 && p.submit.stats().references_retired==1);
         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess); /* retired job: the ring says the CP passed it */
         CHECK(p.submit.wait(2,&ringclock,1000)==kIOReturnBadArgument); /* never submitted */
-        /* The coherence sample runs on every 64th submission only (the first was sampled above). */
-        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==2 && native_adreno_coherence[0]==1);
+        /* With gpu-audit=1 enabled, the coherence sample runs on every 64th audited submission. */
+        native_adreno_audit_mode=1;
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==2 &&
+            native_adreno_coherence[0]==1 && native_adreno_coherence[1]==0x70970001u &&
+            native_adreno_coherence[2]==~0u && native_adreno_coherence[3]==~0u);
         fencemem[1]=2;
         CHECK(p.submit.wait(2,&ringclock,1000)==kIOReturnSuccess);
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==3 && native_adreno_coherence[0]==1);
+        fencemem[1]=3;
+        CHECK(p.submit.wait(3,&ringclock,1000)==kIOReturnSuccess);
+        native_adreno_audit_mode=0;
         CHECK(p.submit.detach()==kIOReturnSuccess);
     }
     /* Every retired job is timed by the driver's clock without the CP's stamps: from its submission, or from the retirement before it
