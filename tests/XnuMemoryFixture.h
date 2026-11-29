@@ -44,6 +44,7 @@ struct MemoryFixture {
     unsigned allocation_fail_count=0;
     bool allocation_fail=false,prepare_fail=false,complete_fail=false,metadata_fail=false;
     bool write_protected_imports=false;   /* user ranges that can only be pinned for reading: prepare() of a writable one reports KERN_PROTECTION_FAILURE */
+    bool self_alias_imports=false;        /* test hook: imported page 1 aliases page 0's physical page */
     bool null_mapping=false,unaligned_mapping=false,wrong_length=false;
     unsigned cache_fail_call=0;
     uint64_t next_physical=0x30000000;
@@ -143,7 +144,9 @@ public:
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
-        ++fixture.segment_calls;*length=4096;return physical_base+2*offset;
+        ++fixture.segment_calls;*length=4096;
+        if(fixture.self_alias_imports && offset==4096)return physical_base;
+        return physical_base+2*offset;
     }
 };
 /* Clock and pmap types the driver's bookkeeping names; the host never measures with them. */
