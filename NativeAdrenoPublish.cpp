@@ -19,6 +19,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSData.h>
 #include <string.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
@@ -1584,6 +1585,18 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     {
         thread_t thread=nullptr;
         if(kernel_thread_start(nativeAdrenoHangcheck,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+    }
+    /* Honest PCI-style vendor/device IDs (4-byte LE OSData) so Dawn/WebGPU and IORegistry
+     * callers identify Qualcomm Adreno 740 via AGXAccelerator's IOService parent without spoofing. */
+    static constexpr uint32_t kQualcommVendorId=0x5143u;
+    const uint32_t deviceId=(info && info->chip_id)?info->chip_id:0x43050a01u;
+    if(OSData *vid=OSData::withBytes(&kQualcommVendorId,sizeof kQualcommVendorId)) {
+        service->setProperty("vendor-id",vid);
+        vid->release();
+    }
+    if(OSData *did=OSData::withBytes(&deviceId,sizeof deviceId)) {
+        service->setProperty("device-id",did);
+        did->release();
     }
     service->setName("NativeAdrenoGpu");
     service->registerService();
