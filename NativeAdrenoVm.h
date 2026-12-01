@@ -95,8 +95,9 @@ struct NativeAdrenoSubmitManifest {
     uint32_t reasons; /* bits 0..7 wire reasons, bit 8 kernel_invalid_handle */
     uint32_t count;
     uint64_t seq;
-    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestLegacyAccesses];
+    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestFlexAccesses]; /* Method 21 carries up to 160 */
 };
+static_assert(__is_trivially_copyable(NativeAdrenoSubmitManifest), "manifest snapshots are copied with memcpy");
 /* OPT-E1: physical page identity of a GPU-written mapping captured at submit time. */
 struct NativeAdrenoWriteTarget {
     uint64_t first_pa;

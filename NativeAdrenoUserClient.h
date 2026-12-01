@@ -143,10 +143,16 @@ public:
         const NativeAdrenoRingClock *);
     IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
+    /* Method 21: input is a NativeAdrenoAbiSubmitManifestFlexHdr followed by its IBs and accesses, input_size bytes in all. */
+    IOReturn submitManifestFlex(const void *input,size_t input_size,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
     IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
 private:
     IOReturn submitInner(const NativeAdrenoAbiSubmit *,const NativeAdrenoSubmitManifest *,
         NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    /* Adds one wire access to a manifest snapshot, or marks the snapshot incomplete if it names no mapped BO range. */
+    void addManifestAccess(NativeAdrenoSubmitManifest &snap,uint64_t handle,uint32_t offset_pages,uint32_t pages_and_flags,
+        uint64_t cpu_tag);
 public:
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
     IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);

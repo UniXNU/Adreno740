@@ -14,7 +14,8 @@ IOReturn NativeAdrenoClient::open(const NativeAdrenoTransport *transport)
     if(reply.abi_version!=NativeAdrenoAbiVersion || reply.input_bits<32 ||
         reply.input_bits>48 || reply.output_bits<32 || reply.output_bits>48 ||
         !reply.max_bo_bytes || (reply.flags&~uint32_t(NativeAdrenoParamsHostImport|NativeAdrenoParamsOwnedCoherent|NativeAdrenoParamsMemoryPressure|
-            NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed|NativeAdrenoParamsStatusPage))) {transport_={};return kIOReturnUnsupported;}
+            NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed|NativeAdrenoParamsStatusPage|
+            NativeAdrenoParamsSubmitManifestFlex))) {transport_={};return kIOReturnUnsupported;}
     params_=reply;open_=true;
     return kIOReturnSuccess;
 }
