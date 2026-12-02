@@ -1484,8 +1484,19 @@ IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) con
         if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
         const size_t offset=(size_t)(iova-m.iova);
         if(!m.memory->mapping()) {
-            for(size_t k=0;k<count && offset+4*k+4<=m.memory->bytes();++k)
-                if(!dramWord(*m.memory,offset+4*k,&out[k]))return kIOReturnUnsupported;
+            if(!native_adreno_dram_read32)return kIOReturnUnsupported;
+            const auto *spans=m.memory->spans();
+            const size_t nspans=m.memory->spanCount();
+            size_t sj=0;
+            for(size_t k=0;k<count && offset+4*k+4<=m.memory->bytes();++k) {
+                const size_t cur=offset+4*k;
+                while(sj<nspans && cur>=spans[sj].offset && cur-spans[sj].offset>=spans[sj].bytes)++sj;
+                if(sj<nspans && cur>=spans[sj].offset && cur-spans[sj].offset<spans[sj].bytes) {
+                    if(native_adreno_dram_read32(spans[sj].physical+(cur-spans[sj].offset),&out[k]))return kIOReturnUnsupported;
+                } else if(!dramWord(*m.memory,cur,&out[k])) {
+                    return kIOReturnUnsupported;
+                }
+            }
             return kIOReturnSuccess;
         }
         for(size_t k=0;k<count && offset+4*k+4<=m.memory->bytes();++k)out[k]=static_cast<const volatile uint32_t *>(m.memory->mapping())[offset/4+k];
