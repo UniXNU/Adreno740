@@ -559,10 +559,13 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes,unsi
 }
 /* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain each span's part of
  * [offset, offset+bytes) by physical address. */
-IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+/* Weak fallback used only by host unit-test binaries that stub NativeAdrenoMaintainPhysicalPages without linking
+ * NativeAdrenoCpu.cpp; kernel builds link the strong batched implementation in NativeAdrenoCpu.cpp. */
+__attribute__((weak)) IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,
+    size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
 {
-    for(size_t i=0;i<span_count_;++i) {
-        const NativeAdrenoPhysicalSpan &span=spans_[i];
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
         const size_t begin=offset>span.offset?offset:span.offset;
         const size_t end=offset+bytes<span.offset+span.bytes?offset+bytes:span.offset+span.bytes;
         if(begin>=end)continue;
@@ -570,4 +573,8 @@ IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeA
         if(status)return status;
     }
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op);
 }

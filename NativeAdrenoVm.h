@@ -235,7 +235,8 @@ public:
     /* After a submission completed: cleans and invalidates the CPU caches over every GPU-writable imported BO, so the owner's mapping
      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
-    IOReturn acquireImported();
+    IOReturn acquireImported(const uint64_t *retiring_vm_next=nullptr,size_t retiring_count=0);
+    bool maintainScopedEnabled() const;
     /* OPT-A1: manifest-scoped cache maintenance (falls back to full publishMapped/acquireImported
      * whenever !complete, gpu-maint-scoped=0, or gpu-maint-all=1; owned BOs are never skipped). */
     IOReturn publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws);

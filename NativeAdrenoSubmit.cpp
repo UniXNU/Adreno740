@@ -719,7 +719,7 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
     preempt_on_=true;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoSubmit::release(Job &job)
+IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
 {
     IOReturn status=kIOReturnSuccess;
     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
@@ -731,7 +731,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
         if(retired)status=retired;else ++stats_.references_retired;
     }
     if(status)return poison();
-    if(vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();
+    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();
     vm->obs3AuditComplete(job.manifest,job.is_ws);
     {
         uint64_t start=0,end=0;
@@ -1282,16 +1282,53 @@ IOReturn NativeAdrenoSubmit::waitRange(uint64_t first,uint64_t count,const Nativ
 IOReturn NativeAdrenoSubmit::retireCompleted()
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    /* Batch consecutive completed fallback (full-VM) jobs on the same VM into a single
+     * acquireImported() pass while keeping scoped manifest jobs on their minimal per-job path. */
+    Job *fallback[8];
+    uint64_t fallback_vm_next[8];
+    size_t fallback_count=0;
+    NativeAdrenoVm *fallback_owner=nullptr;
+    auto flushFallback=[&]() -> IOReturn {
+        if(!fallback_count)return kIOReturnSuccess;
+        for(size_t i=0;i<fallback_count;++i)fallback_vm_next[i]=fallback[i]->vm_next;
+        if(fallback_owner->acquireImported(fallback_vm_next,fallback_count))return poison();
+        for(size_t i=0;i<fallback_count;++i) {
+            const IOReturn status=release(*fallback[i],false);
+            if(status)return status;
+            ++stats_.completed;
+        }
+        fallback_count=0;
+        fallback_owner=nullptr;
+        return kIOReturnSuccess;
+    };
     for(auto &job:jobs_) {
         if(!job.active)continue;
         NativeAdrenoRing *const r=ringOfFence(job.fence);
-    const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;
-        if(state==NativeAdrenoRingFencePoisoned)return poison();
+        const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;
+        if(state==NativeAdrenoRingFencePoisoned) {
+            (void)flushFallback();
+            return poison();
+        }
         if(state!=NativeAdrenoRingFenceComplete)continue;
-        const IOReturn status=release(job);
-        if(status)return status;
-        ++stats_.completed;
+        NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+        const bool is_fallback=(vm==vm_ || !vm->poisoned()) && (!job.manifest.complete || !vm->maintainScopedEnabled());
+        if(is_fallback) {
+            if(fallback_count && (vm!=fallback_owner || fallback_count==sizeof(fallback)/sizeof(fallback[0]))) {
+                const IOReturn status=flushFallback();
+                if(status)return status;
+            }
+            fallback_owner=vm;
+            fallback[fallback_count++]=&job;
+        } else {
+            const IOReturn fl=flushFallback();
+            if(fl)return fl;
+            const IOReturn status=release(job,true);
+            if(status)return status;
+            ++stats_.completed;
+        }
     }
+    const IOReturn status=flushFallback();
+    if(status)return status;
     /* A ring that went idle leaves the CP to the other ring's queued work (driveSwitch decides by priority). */
     driveSwitch(nullptr);
     checkDisplayWatch(false);

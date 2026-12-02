@@ -637,9 +637,21 @@ IOReturn NativeAdrenoVm::publishMapped()
         native_adreno_maint_kind[k][2]=native_adreno_maint_kind[k][2]+(kind_count_[k]-kind_work_[k]);
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::acquireImported()
+bool NativeAdrenoVm::maintainScopedEnabled() const
+{
+    return maintainScoped();
+}
+IOReturn NativeAdrenoVm::acquireImported(const uint64_t *retiring_vm_next,size_t retiring_count)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    auto decFor=[&](const Mapping &m) -> uint32_t {
+        if(!retiring_vm_next || !retiring_count)return 1u;
+        uint32_t n=0;
+        for(size_t k=0;k<retiring_count;++k) {
+            if(m.handle<retiring_vm_next[k])++n;
+        }
+        return n;
+    };
     sync();
     native_adreno_maint_walk[3]=native_adreno_maint_walk[3]+1;
     if(maintainAll()) {
@@ -649,7 +661,8 @@ IOReturn NativeAdrenoVm::acquireImported()
             if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
             if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
             if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
-            if(m.gpu_write_jobs)--m.gpu_write_jobs;
+            const uint32_t dec=decFor(m);
+            m.gpu_write_jobs=m.gpu_write_jobs>dec?m.gpu_write_jobs-dec:0;
         }
         return kIOReturnSuccess;
     }
@@ -658,7 +671,8 @@ IOReturn NativeAdrenoVm::acquireImported()
         Mapping &m=mappings_[care_[i]];
         if(!(m.work&WorkComplete))continue;
         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
-        if(m.gpu_write_jobs)--m.gpu_write_jobs;
+        const uint32_t dec=decFor(m);
+        m.gpu_write_jobs=m.gpu_write_jobs>dec?m.gpu_write_jobs-dec:0;
     }
     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
     return kIOReturnSuccess;
