@@ -302,31 +302,57 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     }
     if(a->config.output_bits<32 || a->config.output_bits>48)return kIOReturnBadArgument;
     uint64_t offset=0,limit=UINT64_C(1)<<a->config.output_bits;
+    uint64_t mem_phys_min=UINT64_MAX,mem_phys_max=0;
     for(size_t j=0;j<memory->spanCount();++j) {
         const auto &span=memory->spans()[j];
         if(span.offset!=offset || !span.physical || !span.bytes || ((span.physical|span.bytes)&4095) ||
             span.bytes>memory->bytes()-offset || span.physical>=limit || span.bytes>limit-span.physical)
             return kIOReturnBadArgument;
         for(const auto &r:regions_)if(r.arena && r.tables->overlaps(span.physical,span.bytes))return kIOReturnBadArgument;
+        if(span.physical<mem_phys_min)mem_phys_min=span.physical;
+        const uint64_t span_end=span.physical+span.bytes;
+        if(span_end>mem_phys_max)mem_phys_max=span_end;
         offset+=span.bytes;
     }
     if(offset!=memory->bytes())return kIOReturnBadArgument;
     /* exclusive (exclusivePages): no mapped range can alias these pages in conflict, so the pass over every other class's ranges is
      * not needed. i568: this pass and the table transaction's walked every one of about 50000 ranges on each map, 0.6 ms of its 0.66. */
     if(exclusive)return kIOReturnSuccess;
-    /* Only another cache/shareability/privilege class can conflict. The new spans are indexed by physical address in the scratch (the
-     * caller grew it to them) and every mapped span of another class is looked up in O(log n). Pages of this driver's own buffers are
-     * all in its ownership map: an import none of whose pages is there can only alias another import. */
+    /* Only another cache/shareability/privilege class can conflict. Pages of this driver's own buffers are all in its ownership map:
+     * an import none of whose pages is there can only alias another import, which phys_index_ tracks per 4 KiB PFN in O(1). */
     const unsigned mine=aliasClass(permissions,writeback,shareability);
     if(spanCount()==class_spans_[mine&15])return kIOReturnSuccess;
     if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
     const bool importsOnly=memory->imported() && !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
+    if(importsOnly && !alias_degraded_) {
+        if(!phys_index_.count())return kIOReturnSuccess;
+        bool need_fallback=false;
+        for(size_t i=0;i<memory->spanCount() && !need_fallback;++i) {
+            const auto &span=memory->spans()[i];
+            const uint64_t end=span.physical+span.bytes;
+            for(uint64_t pa=span.physical;pa<end;pa+=4096) {
+                uint32_t owner=NativeAdrenoPhysPageIndex::kSlotUnknown,cnt=0;
+                if(!phys_index_.findPage(pa>>12,&owner,&cnt))continue;
+                if(cnt==1u && owner!=NativeAdrenoPhysPageIndex::kSlotUnknown && owner<high_) {
+                    const Mapping &m=mappings_[owner];
+                    if(m.memory && m.mapped_spans) {
+                        if(aliasClass(m.permissions,m.writeback,m.shareability)!=mine)return kIOReturnBadArgument;
+                        continue;
+                    }
+                }
+                need_fallback=true;
+                break;
+            }
+        }
+        if(!need_fallback)return kIOReturnSuccess;
+    }
     for(size_t i=0;i<memory->spanCount();++i)alias_scratch_[i]=(uint32_t)i;
     NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),alias_scratch_,memory->spanCount());
     for(size_t k=0;k<high_;++k) {
         const Mapping &m=mappings_[k];
         if(!m.memory || !m.mapped_spans || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
         if(importsOnly && !m.memory->imported())continue;
+        if(m.phys_min<m.phys_max && (m.phys_max<=mem_phys_min || mem_phys_max<=m.phys_min))continue;
         for(size_t j=0;j<m.memory->spanCount();++j)
             if(index.overlaps(m.memory->spans()[j].physical,m.memory->spans()[j].bytes))return kIOReturnBadArgument;
     }
