@@ -96,6 +96,20 @@ public:
         return true;
     }
 
+    bool findPage(uint64_t pfn4, uint32_t *out_owner_slot, uint32_t *out_count) const {
+        if (!cells_ || !count_ || !pfn4 || pfn4 > kPfnMask) return false;
+        const size_t mask = size_ - 1;
+        for (size_t i = home(pfn4), n = 0; n < size_; i = (i + 1) & mask, ++n) {
+            const uint64_t cell = cells_[i];
+            if (!cell) return false;
+            if (pfnOf(cell) != pfn4) continue;
+            if (out_owner_slot) *out_owner_slot = slotOf(cell);
+            if (out_count) *out_count = countOf(cell);
+            return true;
+        }
+        return false;
+    }
+
     InsertResult addPage(uint64_t pfn4, uint32_t my_slot, uint32_t *out_owner_slot) {
         if (!cells_ || !pfn4 || pfn4 > kPfnMask || my_slot >= kSlotUnknown) return Full;
         const size_t mask = size_ - 1;

@@ -224,7 +224,7 @@ private:
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     Job *find(uint32_t fence);
     Job *free();
-    IOReturn release(Job &);
+    IOReturn release(Job &,bool acquire_imports=true);
     IOReturn poison();
     int32_t next_owner_=0;
     /* The clock of the last submission, for the time a job is seen retired (release has no clock of its own). */

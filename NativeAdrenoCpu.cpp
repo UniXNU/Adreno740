@@ -7,6 +7,9 @@
 #include <mach/vm_param.h>
 #include <kern/clock.h>
 #include <vm/memory_types.h>
+#include <kern/thread_call.h>
+#include <machine/machine_routines.h>
+extern "C" int get_preemption_level(void);
 extern "C" vm_offset_t phystokv(uint64_t pa);
 /* Whether a physical page is memory the kernel manages (and phystokv covers): its own range, and on a kernel that adopts DRAM
  * outside that range (a second bank) the adopted pages too. Device memory and memory the firmware keeps are not. */
@@ -130,6 +133,136 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
         __asm__ volatile("dsb sy":::"memory");
         enable_preemption();
     }
+    noteMaintenance(began,bytes);
+    return kIOReturnSuccess;
+}
+namespace {
+struct NativeAdrenoCacheRange {
+    uintptr_t address;
+    size_t bytes;
+};
+template<NativeAdrenoCacheOperation Op>
+void maintainRangeLines(const NativeAdrenoCacheRange *ranges,unsigned count,size_t line)
+{
+    for(unsigned i=0;i<count;++i) {
+        const uintptr_t end=ranges[i].address+ranges[i].bytes;
+        for(uintptr_t address=ranges[i].address;address<end;address+=line) {
+            if constexpr(Op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
+            else if constexpr(Op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
+            else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
+        }
+    }
+}
+IOReturn maintainPhysicalBatch(const NativeAdrenoCacheRange *ranges,unsigned count,NativeAdrenoCacheOperation op)
+{
+    if(!count)return kIOReturnSuccess;
+    disable_preemption();
+    uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
+    const size_t line=(size_t)4<<((ctr>>16)&15);
+    if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
+    __asm__ volatile("dsb sy":::"memory");
+    if(op==NativeAdrenoClean)maintainRangeLines<NativeAdrenoClean>(ranges,count,line);
+    else if(op==NativeAdrenoCleanInvalidate)maintainRangeLines<NativeAdrenoCleanInvalidate>(ranges,count,line);
+    else maintainRangeLines<NativeAdrenoInvalidate>(ranges,count,line);
+    __asm__ volatile("dsb sy":::"memory");
+    enable_preemption();
+    return kIOReturnSuccess;
+}
+IOReturn walkPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    const size_t end=offset+bytes;
+    NativeAdrenoCacheRange ranges[64];
+    unsigned used=0;
+    size_t batch_bytes=0;
+    bool did_batch=false;
+    constexpr size_t kMaxBatchBytes=64u*4096u;
+    for(size_t i=0;i<count && offset<end;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
+        if(!span.physical || !span.bytes || ((span.offset|span.physical|span.bytes)&4095) ||
+            span.physical>UINT64_MAX-span.bytes || span.offset>offset)return kIOReturnBadArgument;
+        uint64_t within=offset-span.offset;
+        if(within>=span.bytes)continue;
+        while(within<span.bytes && offset<end) {
+            const uint64_t page=span.physical+within;
+            if(kernelPage(page)) {
+                const uintptr_t alias=phystokv(page);
+                if(!alias || alias>UINTPTR_MAX-4096u)return kIOReturnUnsupported;
+                if(used>0 && ranges[used-1].address+ranges[used-1].bytes==alias) {
+                    ranges[used-1].bytes+=4096u;
+                } else {
+                    ranges[used++]={alias,4096u};
+                }
+                batch_bytes+=4096u;
+                if(used==64u || batch_bytes>=kMaxBatchBytes) {
+                    const IOReturn status=maintainPhysicalBatch(ranges,used,op);
+                    if(status)return status;
+                    did_batch=true;
+                    used=0;batch_bytes=0;
+                }
+            }
+            within+=4096u;
+            offset+=4096u;
+        }
+    }
+    if(offset!=end)return kIOReturnBadArgument;
+    if(used)return maintainPhysicalBatch(ranges,used,op);
+    if(!did_batch)__asm__ volatile("dsb sy":::"memory");
+    return kIOReturnSuccess;
+}
+struct ReadCleanJob {
+    const NativeAdrenoPhysicalSpan *spans;
+    size_t count,offset,bytes;
+    IOReturn status;
+};
+thread_call_t gReadCleanWorker=nullptr;
+bool gReadCleanWorkerBusy=false;
+void runReadCleanTail(thread_call_param_t,thread_call_param_t context)
+{
+    auto &job=*static_cast<ReadCleanJob *>(context);
+    job.status=walkPhysicalSpans(job.spans,job.count,job.offset,job.bytes,NativeAdrenoClean);
+}
+thread_call_t ensureReadCleanWorker()
+{
+    thread_call_t worker=__atomic_load_n(&gReadCleanWorker,__ATOMIC_ACQUIRE);
+    if(worker)return worker;
+    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,THREAD_CALL_PRIORITY_USER);
+    if(!worker)return nullptr;
+    thread_call_t empty=nullptr;
+    if(!__atomic_compare_exchange_n(&gReadCleanWorker,&empty,worker,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {
+        thread_call_free(worker);
+        return empty;
+    }
+    return worker;
+}
+}
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    if(!spans || !count || !bytes || ((offset|bytes)&4095) || offset>SIZE_MAX-bytes || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
+        return kIOReturnBadArgument;
+    const uint64_t began=mach_absolute_time();
+    IOReturn status=kIOReturnSuccess;
+    bool idle=false;
+    if(op==NativeAdrenoClean && bytes>=2u*1024u*1024u && ml_get_interrupts_enabled() &&
+        !ml_at_interrupt_context() && !get_preemption_level() &&
+        __atomic_compare_exchange_n(&gReadCleanWorkerBusy,&idle,true,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+        thread_call_t worker=ensureReadCleanWorker();
+        if(worker) {
+            const size_t head=(bytes/2u)&~size_t(4095u);
+            ReadCleanJob tail{spans,count,offset+head,bytes-head,kIOReturnNotReady};
+            __asm__ volatile("dsb sy":::"memory");
+            thread_call_enter1(worker,&tail);
+            status=walkPhysicalSpans(spans,count,offset,head,op);
+            if(thread_call_cancel_wait(worker)) {if(!status)runReadCleanTail(nullptr,&tail); else tail.status=status;}
+            __atomic_store_n(&gReadCleanWorkerBusy,false,__ATOMIC_RELEASE);
+            if(!status)status=tail.status;
+        } else {
+            __atomic_store_n(&gReadCleanWorkerBusy,false,__ATOMIC_RELEASE);
+            status=walkPhysicalSpans(spans,count,offset,bytes,op);
+        }
+    } else {
+        status=walkPhysicalSpans(spans,count,offset,bytes,op);
+    }
+    if(status)return status;
     noteMaintenance(began,bytes);
     return kIOReturnSuccess;
 }
