@@ -12,6 +12,7 @@ extern "C" {
 extern volatile uint32_t native_adreno_stall_hang;
 extern volatile uint32_t native_adreno_stall_capture_status;
 extern volatile uint32_t native_adreno_stall[24];
+extern volatile uint32_t native_adreno_stall_find[14];
 extern volatile uint32_t native_adreno_stall_fault[32];
 extern volatile uint32_t native_adreno_switch_timeouts;
 }
@@ -862,6 +863,129 @@ int main()
         CHECK(spy.calls==4);
         native_adreno_disarm_display_watch();
         std::puts("PASS M4.8 Component C display fence-watch hooks");
+        }
+    }
+    /* Bounded snapshot() IB scan: a 2 MiB (512K-dword) unmapped multi-span IB1 with SMMU far=0x240 must
+     * scan <= 16384 dwords total, prioritize the CP neighborhood window around reached, and obey the
+     * 50 ms wall-clock deadline so a hang never freezes the driver lock for minutes. */
+    {
+        auto setupLarge=[&](Path &p,NativeAdrenoMemory &bigIb,uint64_t &bigHandle,size_t ibBytes) {
+            smmuReset();cp=CpPeer{};clock_us=1000000ull;
+            std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
+            CHECK(NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,0x800000,4u<<20,0,1024,&p.arena,&p.state,&p.visibility)==kIOReturnSuccess);
+            context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.lower_tables=&p.state.tables,
+                .id0=mmio[0x20/4],.id2=mmio[0x28/4],.asid=1,.coherent_walk=1,
+                .stall_on_fault=0,.continue_after_fault=1};
+            ArmSmmu4KContextConfig actual=context;
+            CHECK(ArmSmmu4KEncodeContext(&actual,&context_image)==ArmSmmu4KSuccess);
+            mmio[0x1008/4]=context_image.cbar;mmio[0x1808/4]=context_image.cba2r;
+            mmio[CB/4]=context_image.sctlr;mmio[(CB+0x10)/4]=context_image.tcr2;mmio[(CB+0x30)/4]=context_image.tcr;
+            std::memcpy(mmio+(CB+0x20)/4,&context_image.ttbr0,8);
+            std::memcpy(mmio+(CB+0x28)/4,&context_image.ttbr1,8);
+            mmio[(CB+0x38)/4]=context_image.mair0;
+            CHECK(ArmSmmu4KAttachStreams(&smmuio,&streams,routes,2,2,&context,&route_result)==ArmSmmu4KSuccess);
+            NativeAdrenoVmRegion lower={&p.tables,&p.arena,&p.state};
+            CHECK(p.vm.attach(&smmuio,&context,&streams,&lower,nullptr,32,1000)==kIOReturnSuccess);
+            CHECK(bigIb.allocateSystem(ibBytes,40,ibBytes,true)==kIOReturnSuccess);
+            CHECK(bigIb.mapping()==nullptr);
+            CHECK(p.vm.map(&bigIb,0,0x800000,3,0,2,&bigHandle)==kIOReturnSuccess);
+            CHECK(p.ring.attach(&ringio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(p.submit.attach(&p.vm,&p.ring)==kIOReturnSuccess);
+        };
+        /* Case 1: 512K-dword (2 MiB) IB1 stopped at dword 262,144 -> CP window hits IB2 + far=0x240, total <= 16384 dwords. */
+        {
+            Path p;NativeAdrenoMemory bigIb;uint64_t bigHandle=0;
+            constexpr uint32_t kTotalDwords=512u*1024u;
+            constexpr uint32_t kReached=262144u;
+            setupLarge(p,bigIb,bigHandle,(size_t)kTotalDwords*4u);
+            static uint64_t ib2_pa_0=0,ib2_pa_1=0,far_pa=0;
+            static uint32_t dram_calls=0;
+            dram_calls=0;
+            auto spanPhys=[&](uint32_t dword_idx) -> uint64_t {
+                const size_t off=(size_t)dword_idx*4u;
+                for(size_t j=0;j<bigIb.spanCount();++j) {
+                    const auto &sp=bigIb.spans()[j];
+                    if(off>=sp.offset && off-sp.offset<sp.bytes)return sp.physical+(off-sp.offset);
+                }
+                std::abort();
+            };
+            ib2_pa_0=spanPhys(kReached+10u);
+            ib2_pa_1=spanPhys(kReached+11u);
+            far_pa=spanPhys(kReached+40u);
+            native_adreno_dram_read32=[](uint64_t physical,uint32_t *value) -> int {
+                ++dram_calls;
+                if(physical==ib2_pa_0)*value=(7u<<28)|(0x3fu<<16)|3u;
+                else if(physical==ib2_pa_1)*value=0x00880000u;
+                else if(physical==far_pa)*value=0x240u;
+                else *value=0u;
+                return 0;
+            };
+            NativeAdrenoSubmitBuffer buffer{bigHandle,0x800000,kTotalDwords*4u};
+            uint32_t fence=0;
+            CHECK(p.submit.submit(&p.vm,&buffer,1,0,&fence,&ringclock)==kIOReturnSuccess);
+            uint32_t ib_rptr=0;
+            for(uint32_t ri=0;ri+4<=p.ring.writePointer();++ri) {
+                if((ringmem[ri]>>28)==7u && ((ringmem[ri]>>16)&0x7fu)==0x3fu && (ringmem[ri]&0x3fffu)==3u) {
+                    ib_rptr=ri+4u;break;
+                }
+            }
+            CHECK(ib_rptr!=0u);
+            cp.regs[0x0806]=ib_rptr;                           /* RingRptr: immediately after IB1 packet (CP inside IB1) */
+            cp.regs[0x092a]=kTotalDwords-kReached;             /* CP_IB1_REM_SIZE -> reached = 262,144 */
+            cp.regs[0x092b]=0x00880000u;                       /* CP_IB2_BASE_LO */
+            mmio[(CB+0x58)/4]=0x80000402u;                     /* SMMU fault active */
+            mmio[(CB+0x60)/4]=0x240u;                          /* far_low = 0x240, far_high = 0 */
+            bool hung=false;
+            for(unsigned i=0;i<4 && !hung;++i)CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess);
+            native_adreno_dram_read32=nullptr;
+            const uint32_t total_scanned=native_adreno_stall_find[12]+native_adreno_stall_fault[31];
+            CHECK(hung && total_scanned<=16384u && dram_calls<=16384u+64u);
+            CHECK(native_adreno_stall_find[0]>=1u && native_adreno_stall_find[4]==kReached+10u);
+            CHECK(native_adreno_stall_fault[0]>=1u && native_adreno_stall_fault[5]==kReached+40u);
+            fencemem[1]=fence;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.vm.unmap(bigHandle)==kIOReturnSuccess && bigIb.release()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+            std::puts("PASS bounded snapshot scan caps 512K-dword unmapped IB1 at <=16384 dwords and catches CP-window IB2+fault");
+        }
+        /* Case 2: Slow DRAM reads exceeding 50 ms wall-clock budget abort snapshot scan immediately. */
+        {
+            Path p;NativeAdrenoMemory bigIb;uint64_t bigHandle=0;
+            constexpr uint32_t kTotalDwords=256u*1024u;
+            setupLarge(p,bigIb,bigHandle,(size_t)kTotalDwords*4u);
+            static uint32_t slow_calls=0;
+            slow_calls=0;
+            native_adreno_dram_read32=[](uint64_t,uint32_t *value) -> int {
+                ++slow_calls;
+                clock_us+=60ull;   /* 1024 dwords = 61.44 ms > 50 ms budget */
+                *value=0u;
+                return 0;
+            };
+            NativeAdrenoSubmitBuffer buffer{bigHandle,0x800000,kTotalDwords*4u};
+            uint32_t fence=0;
+            CHECK(p.submit.submit(&p.vm,&buffer,1,0,&fence,&ringclock)==kIOReturnSuccess);
+            uint32_t ib_rptr=0;
+            for(uint32_t ri=0;ri+4<=p.ring.writePointer();++ri) {
+                if((ringmem[ri]>>28)==7u && ((ringmem[ri]>>16)&0x7fu)==0x3fu && (ringmem[ri]&0x3fffu)==3u) {
+                    ib_rptr=ri+4u;break;
+                }
+            }
+            CHECK(ib_rptr!=0u);
+            cp.regs[0x0806]=ib_rptr;
+            cp.regs[0x092a]=kTotalDwords/2u;
+            cp.regs[0x092b]=0x00880000u;
+            mmio[(CB+0x58)/4]=0x80000402u;
+            mmio[(CB+0x60)/4]=0x240u;
+            bool hung=false;
+            for(unsigned i=0;i<4 && !hung;++i)CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess);
+            native_adreno_dram_read32=nullptr;
+            const uint32_t total_scanned=native_adreno_stall_find[12]+native_adreno_stall_fault[31];
+            CHECK(hung && total_scanned<=2048u && slow_calls<=2048u+64u);
+            fencemem[1]=fence;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.vm.unmap(bigHandle)==kIOReturnSuccess && bigIb.release()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+            std::puts("PASS bounded snapshot scan enforces 50 ms wall-clock deadline on slow DRAM reads");
         }
     }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
