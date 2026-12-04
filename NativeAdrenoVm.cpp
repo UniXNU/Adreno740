@@ -1023,7 +1023,7 @@ static bool obs3MergeEntry(NativeAdrenoSubmitManifest *m,uint64_t vm_handle,uint
         if(m->entries[i].cpu_tag!=cpu_tag)m->entries[i].cpu_tag=0;
         return true;
     }
-    if(m->count>=NativeAdrenoAbiMaxManifestAccesses)return false;
+    if(m->count>=NativeAdrenoAbiMaxManifestFlexAccesses)return false;
     m->entries[m->count++]={vm_handle,off_p,cnt_p,(uint8_t)(access&3u),cpu_tag};
     return true;
 }
@@ -1031,11 +1031,12 @@ void NativeAdrenoVm::obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,Native
     int32_t owner_pid,bool is_ws)
 {
     if(!resolved)return;
-    *resolved={};
+    /* memset/memcpy, not aggregate assignment: the snapshot is 5 KiB and must not get a kernel stack temporary. */
+    memset(resolved,0,sizeof(*resolved));
     if(in) {
-        *resolved=*in;
-        if(resolved->count>NativeAdrenoAbiMaxManifestAccesses) {
-            resolved->count=NativeAdrenoAbiMaxManifestAccesses;
+        memcpy(resolved,in,sizeof(*resolved));
+        if(resolved->count>NativeAdrenoAbiMaxManifestFlexAccesses) {
+            resolved->count=NativeAdrenoAbiMaxManifestFlexAccesses;
             resolved->complete=false;
             resolved->reasons|=(1u<<4);
         }
