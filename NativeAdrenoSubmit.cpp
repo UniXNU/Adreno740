@@ -591,7 +591,13 @@ bool NativeAdrenoSubmit::completeSwitch()
     if(!preempt_.releaseKeepalive()) {markPreemptDead(7);return false;}
     if(preempt_.loaded()==1) {
         low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
-        low_slice_until_=aging_grant_ && low_service_us_?low_service_us_+PreemptAgingSliceUs:0;
+        uint32_t slice_us=aging_grant_?PreemptAgingSliceUs:0;
+        if(!aging_grant_ && preempt_min_slice_us_ && !pendingOn(0)) {
+            slice_us=preempt_min_slice_us_;
+        } else if(aging_grant_ && preempt_min_slice_us_>slice_us) {
+            slice_us=preempt_min_slice_us_;
+        }
+        low_slice_until_=slice_us && low_service_us_?low_service_us_+slice_us:0;
     }
     aging_grant_=false;
     return true;
@@ -709,7 +715,16 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
         if(aging<PreemptAgingMinUs)aging=PreemptAgingMinUs;
         else if(aging>PreemptAgingMaxUs)aging=PreemptAgingMaxUs;
     }
-    preempt_aging_us_=aging;preempt_nudges_=0;
+    uint32_t min_slice=PreemptMinSliceDefaultUs;
+#ifdef __APPLE__
+    static const char kMinSliceArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-preempt-min-slice-us";
+#else
+    static const char kMinSliceArg[]="gpu-preempt-min-slice-us";
+#endif
+    if(PE_parse_boot_argn(kMinSliceArg,&min_slice,sizeof min_slice)) {
+        if(min_slice>PreemptMinSliceMaxUs)min_slice=PreemptMinSliceMaxUs;
+    }
+    preempt_aging_us_=aging;preempt_min_slice_us_=min_slice;preempt_nudges_=0;
     rings_[0]=high;rings_[1]=low;ring_count_=2;
     gpuTraceEvent(GpuTraceConfig,0,2,setup.mode,table_mode_,PreemptSwitchTimeoutUs,preempt_aging_us_,PreemptAgingSliceUs);
     high->setCurrent(true);low->setCurrent(false);

@@ -67,7 +67,7 @@ extern "C" volatile uint32_t native_adreno_sync_audit[6];
 extern "C" volatile uint32_t native_adreno_maint_all;
 /* OPT-A1: gpu-maint-scoped=0/1 (read at first use; ~0 until then; default 1 after #678/#681 KEEP; overridden by gpu-maint-scoped=0 or gpu-maint-all=1). */
 extern "C" volatile uint32_t native_adreno_maint_scoped;
-/* M4.8 P0-B1: gpu-impw-seed-skip=0/1/2 (~0 until first use; default 1: skip WorkSubmit dc cvac on READ-only
+/* M4.8 P0-B1: gpu-impw-seed-skip=0/1/2 (~0 until first use; default 2: skip WorkSubmit dc cvac on RO+RW
  * impw entries with matching cpu_tag and covered page range; 2: also skip WRITE WorkSubmit clean; 0: off).
  * WorkComplete acquireImportedScoped (dc civac) is never skipped in any mode. */
 extern "C" volatile uint32_t native_adreno_impw_seed_skip;

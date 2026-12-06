@@ -8,6 +8,8 @@
 #include <vector>
 extern "C" volatile uint32_t native_adreno_io_coherent;
 extern "C" volatile uint32_t native_adreno_coherent_skips[4];
+extern "C" uint32_t native_adreno_submit_count(void);
+extern "C" volatile uint32_t native_adreno_method_stats[20][4];
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 static std::vector<std::vector<uint64_t>> rejected;
 extern "C" void native_adreno_submit_rejected(uint32_t stage,uint32_t index,uint32_t status,
@@ -703,6 +705,8 @@ int main()
         NativeAdrenoAbiQueueReply after{};
         CHECK(p.client.createQueue(&after)==kIOReturnNotReady);
     }
+    CHECK(native_adreno_submit_count() == native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0]);
+    CHECK(native_adreno_submit_count() >= 1u);
     std::printf("PASS: 1 complete user-client transaction with pre-submit wait, 1 CPU mapping lease block, 1 queue lifecycle block, 3 metadata refusals, 1 dispatched transaction, 6 dispatch size/argument refusals, 6 allocation refusals, 7 map refusals and 1 poisoned-commit retention case, 1 two-client shared-ring block with 8 scope/window refusals, 1 late-client first-scope block over software SMMU/CP peers\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */

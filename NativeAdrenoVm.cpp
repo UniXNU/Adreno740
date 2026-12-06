@@ -42,8 +42,8 @@ static uint32_t impwSeedSkipMode()
 {
     if(native_adreno_impw_seed_skip==~0u) {
         static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-impw-seed-skip";
-        uint32_t mode=1;PE_parse_boot_argn(kArg,&mode,sizeof mode);
-        native_adreno_impw_seed_skip=mode<=2?mode:1;
+        uint32_t mode=2;PE_parse_boot_argn(kArg,&mode,sizeof mode);
+        native_adreno_impw_seed_skip=mode<=2?mode:2;
     }
     return maintainAll()?0u:native_adreno_impw_seed_skip;
 }

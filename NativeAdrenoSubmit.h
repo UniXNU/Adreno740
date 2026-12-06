@@ -169,6 +169,7 @@ private:
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
+        PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
         PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 20 ms */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     uint64_t low_service_us_=0,low_slice_until_=0;
@@ -188,7 +189,7 @@ private:
     void resetSurfaceGenTable();
     void bumpSurfaceGenOverflow();
     void recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete);
-    uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_nudges_=0;
+    uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_min_slice_us_=PreemptMinSliceDefaultUs,preempt_nudges_=0;
     uint32_t dropped_jobs_=0;   /* jobs ended without retiring: their process's address space was out of use */
     void markPreemptDead(uint32_t reason);
     void checkDisplayWatch(bool forceWake=false);

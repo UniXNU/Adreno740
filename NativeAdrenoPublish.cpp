@@ -32,6 +32,7 @@
 
 extern "C" void proc_selfname(char *, int);
 extern "C" int proc_selfpid(void);
+extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));
 /* Submission callers hold g.lock. Keep the first failures outside the rolling
  * trace so a later snapshot still identifies the rejected IB. */
 extern "C" {
@@ -1079,6 +1080,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         spans=native_adreno_bo_memory[1]-spans;
         dispatched=mach_absolute_time();
         unlockTimed(lockWait);
+        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&
+           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
+           &sheng_sched_note_gpu_client_thread)
+            sheng_sched_note_gpu_client_thread();
         const bool taken=offered && !pages.held();
         NativeAdrenoMemory::discardSystem(&pages);
         if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}

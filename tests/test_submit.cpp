@@ -17,10 +17,16 @@ extern volatile uint32_t native_adreno_switch_timeouts;
 }
 static bool test_boot_aging_set=false;
 static uint32_t test_boot_aging_val=0;
+static bool test_boot_min_slice_set=false;
+static uint32_t test_boot_min_slice_val=0;
 extern "C" boolean_t PE_parse_boot_argn(const char *name,void *out,int len)
 {
     if(test_boot_aging_set && name && std::strcmp(name,"gpu-preempt-aging-us")==0 && out && len>=(int)sizeof(uint32_t)) {
         std::memcpy(out,&test_boot_aging_val,sizeof(uint32_t));
+        return 1;
+    }
+    if(test_boot_min_slice_set && name && std::strcmp(name,"gpu-preempt-min-slice-us")==0 && out && len>=(int)sizeof(uint32_t)) {
+        std::memcpy(out,&test_boot_min_slice_val,sizeof(uint32_t));
         return 1;
     }
     return 0;
@@ -441,8 +447,22 @@ int main()
         cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());fencemem[1]=second;CHECK(p.submit.retireCompleted()==0);
         p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&first,&ringclock)==0);
         cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+        // Verify default 1200 us Ring 1 minimum slice holds Ring 1 until 1200 us elapses when Ring 0 was idle on entry.
+        {
+            uint32_t probe_high=0;
+            clock_us+=500; // within 1200 us min slice -> Ring 0 waits
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&probe_high,&ringclock)==0);
+            CHECK(cp.regs[0x08a0]==0x340); // no immediate preempt ping-pong during 1200 us slice
+            clock_us+=800; // > 1200 us -> Ring 0 preempts cleanly
+            CHECK(p.submit.retireCompleted()==0 && cp.regs[0x08a0]==0x341);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+            fencemem[0]=p.ring.writePointer();fencemem[1]=probe_high;
+            CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==1);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+        }
         // Another ring can advance beyond the small fence-history table while this job remains pending.
         for(unsigned i=0;i<8193;++i) {
+            clock_us+=1500;
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&second,&ringclock)==0);
             cp.regs[0x08a0]=0x340;(void)p.submit.preemptIrq();
             fencemem[0]=p.ring.writePointer();fencemem[1]=second;
@@ -680,7 +700,8 @@ int main()
             for(uint32_t r:cp.writes)if(r==0x0807)wrote_wptr=true;
             CHECK(!wrote_wptr && p.submit.preemptStats().restored_wptr==0);
             CHECK(gmu.vals.size()==2 && gmu.vals[0]==1 && gmu.vals[1]==0 && cp.barriers>b_before && cp.barriers>gmu.barriers_at[1]);
-            /* Work queued on incoming ring during an in-flight switch still restores WPTR once on completion. */
+            /* Work queued on incoming ring during an in-flight switch still restores WPTR once on completion (past 1200 us min slice). */
+            clock_us+=1500;
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf1,&ringclock)==0);
             CHECK((cp.regs[0x08a0]&1) && !p.ring.restorePending());
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf2,&ringclock)==0);
@@ -688,6 +709,19 @@ int main()
             cp.writes.clear();cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
             wrote_wptr=false;for(uint32_t r:cp.writes)if(r==0x0807)wrote_wptr=true;
             CHECK(wrote_wptr && !p.ring.restorePending() && cp.regs[0x0807]==p.ring.writePointer() && p.submit.preemptStats().restored_wptr==1);
+        }
+        /* 2b. gpu-preempt-min-slice-us=0 rollback restores immediate Ring 0 preemption at 0 us. */
+        {
+            test_boot_min_slice_set=true;test_boot_min_slice_val=0;
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0,hf=0;
+            clock_us=10;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==0);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf,&ringclock)==0);
+            CHECK((cp.regs[0x08a0]&1)!=0); // immediate switch back with min-slice=0
+            test_boot_min_slice_set=false;
         }
         /* 3. Idle-stuck ring 1 -> ring 0 Subcase A: bare 5-dword CP_CONTEXT_SWITCH_YIELD appended at 10 ms. */
         {
