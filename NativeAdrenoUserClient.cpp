@@ -9,8 +9,18 @@ extern "C" volatile uint32_t native_adreno_trace_stage;
 /* 0 keeps user BOs cacheable and maintained before every submission (int-070..097); the board sets it from the gpu-wc boot argument. */
 /* gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
  * write-combine: no write-combined audit and no cache maintenance per submission. Effective only once the board proved IO coherence. */
-extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0;extern volatile uint32_t native_adreno_io_coherent;}
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0,native_adreno_import_rw_coherent=~0u;extern volatile uint32_t native_adreno_io_coherent;}
 bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
+bool NativeAdrenoUserClient::importRwCoherentEnabled()
+{
+    if(native_adreno_import_rw_coherent==~0u) {
+        uint32_t on=1;
+        PE_parse_boot_argn("gpu-import-rw-coherent",&on,sizeof on);
+        native_adreno_import_rw_coherent=on?1u:0u;
+    }
+    return native_adreno_import_rw_coherent!=0;
+}
 bool NativeAdrenoUserClient::systemWriteCombined() {return native_adreno_wc_enabled && !ownedCoherent();}
 static bool gNativeAdrenoStatusPageEnabled=false;
 bool NativeAdrenoUserClient::statusPageEnabled() {return gNativeAdrenoStatusPageEnabled;}
@@ -215,7 +225,9 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->flags=NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u)|
         NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
-        (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u);params->max_bo_bytes=maxBoBytes();
+        (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|
+        (ownedCoherent() && importRwCoherentEnabled() && !render_server_?NativeAdrenoParamsImportRwCoherent:0u);
+    params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
 /* Per client slot (4, the kernel's own client last): [0] live objects now, [1] their peak, [2] refused BoAllocs, [3] last refusal status,
@@ -340,6 +352,14 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
      * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
     /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
      * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
+    /* Opt-in WB-IS coherence for non-compositor VM_WIMG_DEFAULT RW imports: reject if IO coherence is off,
+     * disabled via boot-arg, caller is render server (DPU scanout is non-coherent), backing pages are
+     * non-cacheable/WC (ownerUncached), or shareability is not inner-shareable (3). */
+    if(entry->memory.imported() && (permissions&2u) && request->writeback) {
+        if(!native_adreno_io_coherent || !importRwCoherentEnabled() || render_server_ ||
+            entry->memory.ownerUncached() || request->shareability!=3u)
+            return kIOReturnBadArgument;
+    }
     const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);

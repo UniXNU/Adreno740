@@ -682,12 +682,19 @@ bool NativeAdrenoSubmit::fencePending(uint32_t fence)
 {
     if(!attached_ || poisoned_ || !fence)return false;
     const Job *const job=find(fence);
+    if(job && job->retiring)return true;
     /* Two rings: a fence without a job was retired (wait() succeeds at once) or never handed out (wait() refuses it). */
     if(preemption() && !job)return false;
     NativeAdrenoRing *const r=job?ring(job->ring):ringOfFence(fence);
     uint32_t done=0;
     if(!r || r->poisoned() || fence>r->lastSubmitted() || r->fenceValue(&done))return false;
     return done<fence;
+}
+bool NativeAdrenoSubmit::isFenceRetiring(uint32_t fence) const
+{
+    if(!attached_ || !fence)return false;
+    for(const auto &job:jobs_)if(job.active && job.fence==fence)return job.retiring;
+    return false;
 }
 IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on)
 {
@@ -846,7 +853,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
-    IOReturn swept=retireCompleted();
+    IOReturn swept=retireCompleted(defer_submit_acquire_);
     if(swept)return nativeAdrenoSubmitRejected(swept,NativeAdrenoSubmitRetirement);
     Job *job=free();
     if(!job)return kIOReturnNoMemory;
@@ -1236,6 +1243,7 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     Job *job=find(fence);
+    if(job && job->retiring)return kIOReturnBusy;
     if(preemption() && fence && fence_issued_ && (int32_t)(fence-fence_issued_)<=0 && !job)return kIOReturnSuccess;
     driveSwitch(clock);
     uint32_t observed=0;
@@ -1294,7 +1302,7 @@ IOReturn NativeAdrenoSubmit::waitRange(uint64_t first,uint64_t count,const Nativ
     }
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoSubmit::retireCompleted()
+IOReturn NativeAdrenoSubmit::retireCompleted(bool skip_acquire_jobs)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     /* Batch consecutive completed fallback (full-VM) jobs on the same VM into a single
@@ -1317,7 +1325,7 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
         return kIOReturnSuccess;
     };
     for(auto &job:jobs_) {
-        if(!job.active)continue;
+        if(!job.active || job.retiring)continue;
         NativeAdrenoRing *const r=ringOfFence(job.fence);
         const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;
         if(state==NativeAdrenoRingFencePoisoned) {
@@ -1326,6 +1334,7 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
         }
         if(state!=NativeAdrenoRingFenceComplete)continue;
         NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+        if(skip_acquire_jobs && (vm==vm_ || !vm->poisoned()) && vm->needsAcquireWork(job.manifest))continue;
         const bool is_fallback=(vm==vm_ || !vm->poisoned()) && (!job.manifest.complete || !vm->maintainScopedEnabled());
         if(is_fallback) {
             if(fallback_count && (vm!=fallback_owner || fallback_count==sizeof(fallback)/sizeof(fallback[0]))) {
@@ -1348,6 +1357,81 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
     driveSwitch(nullptr);
     checkDisplayWatch(false);
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoSubmit::beginRetireCompleted(RetireBatch *batch)
+{
+    if(!batch)return kIOReturnBadArgument;
+    *batch={};
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    for(auto &job:jobs_) {
+        if(!job.active || job.retiring)continue;
+        NativeAdrenoRing *const r=ringOfFence(job.fence);
+        const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;
+        if(state==NativeAdrenoRingFencePoisoned)return poison();
+        if(state!=NativeAdrenoRingFenceComplete)continue;
+        NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+        if(vm!=vm_ && vm->poisoned()) {
+            const IOReturn status=release(job,false);
+            if(status)return status;
+            ++stats_.completed;
+            ++batch->inline_retired;
+            continue;
+        }
+        if(batch->job_count>=RetireBatchMaxJobs) {batch->more=true;break;}
+        const bool scoped=job.manifest.complete && vm->maintainScopedEnabled();
+        const NativeAdrenoVm::AcquireCollect col=scoped
+            ?vm->collectAcquireScoped(job.manifest,job.is_ws,batch->acquires,RetireBatchMaxAcquires,&batch->acquire_count)
+            :vm->collectAcquireFallback(job.vm_next,batch->acquires,RetireBatchMaxAcquires,&batch->acquire_count);
+        if(col==NativeAdrenoVm::AcquireCollect::DoneInline) {
+            const IOReturn status=release(job,false);
+            if(status)return status;
+            ++stats_.completed;
+            ++batch->inline_retired;
+        } else if(col==NativeAdrenoVm::AcquireCollect::Collected) {
+            job.retiring=true;
+            batch->jobs[batch->job_count++]=&job;
+        } else if(col==NativeAdrenoVm::AcquireCollect::Overflow) {
+            if(batch->job_count>0) {batch->more=true;break;}
+            /* Single job exceeds batch acquire capacity: retire synchronously inline. */
+            const IOReturn status=release(job,true);
+            if(status)return status;
+            ++stats_.completed;
+            ++batch->inline_retired;
+        } else {
+            return poison();
+        }
+    }
+    driveSwitch(nullptr);
+    checkDisplayWatch(false);
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoSubmit::finishRetireCompleted(const RetireBatch &batch)
+{
+    bool any_err=false;
+    /* Always unpin every mapping first, even if an error or poison occurred while unlocked. */
+    for(size_t i=0;i<batch.acquire_count;++i) {
+        const auto &it=batch.acquires[i];
+        if(it.vm && it.vm->finishAcquireItem(it.vm_handle,it.gpu_write_dec,it.status)!=kIOReturnSuccess)
+            any_err=true;
+    }
+    IOReturn result=kIOReturnSuccess;
+    for(size_t i=0;i<batch.job_count;++i) {
+        Job *job=batch.jobs[i];
+        if(!job)continue;
+        job->retiring=false;
+        if(!any_err && !poisoned_) {
+            const IOReturn st=release(*job,false);
+            if(st) {any_err=true;result=st;}
+            else ++stats_.completed;
+        }
+    }
+    if(any_err && !poisoned_)result=poison();
+    else if(poisoned_ && !result)result=kIOReturnNotReady;
+    if(!poisoned_) {
+        driveSwitch(nullptr);
+        checkDisplayWatch(false);
+    }
+    return result;
 }
 bool NativeAdrenoSubmit::madeProgress()
 {
@@ -1385,7 +1469,7 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
         const bool reachable=!preempt_.inFlight() && !pendingOn(0);
         /* The same holds for a first-ring job once switching is given up with the CP left on the second ring (a switch back that
          * the CP never finished): the job waits for a CP that will not come, and is not to blame for it. */
-        for(auto &job:jobs_)if(job.active && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
+        for(auto &job:jobs_)if(job.active && !job.retiring && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
             const bool aged=job.ring==1 && reachable && now && job.submit_us && now-job.submit_us>PreemptStrandedUs;
             if(preempt_dead_ || aged) {
                 /* Keep the stranded ring's state before recovery rewrites its pointers. */

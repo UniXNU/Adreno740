@@ -146,6 +146,9 @@ public:
      * to maintain them through, and the pool drops whatever a client's own view cached before the pages change hands. */
     bool holdsCpuLines(bool include_write_combined) const
     {return !grant_ && !(imported_ && owner_uncached_) && !(write_combined_ && !include_write_combined);}
+    /* Whether acquireDeviceWrites() will perform CPU cache invalidation on this backing. */
+    bool needsAcquireDeviceWrites() const
+    {return backed() && prepared_ && !quarantined_ && !grant_ && !(imported_ && owner_uncached_) && (!write_combined_ || imported_);}
     /* Whether reassertWriteCombined has pages to look at. */
     bool reassertable() const {return write_combined_ && span_count_ && !system_;}
     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for system memory:

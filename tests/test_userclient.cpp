@@ -2,6 +2,17 @@
 /* Real user-client body over software SMMU/CP register peers. No IOKit. */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
+extern "C" {
+extern volatile uint32_t native_adreno_io_coherent;
+extern volatile uint32_t native_adreno_owned_coherent;
+extern volatile uint32_t native_adreno_import_rw_coherent;
+}
+static bool test_import_uncached_override = false;
+bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans, size_t count) {
+    (void)spans; (void)count;
+    return test_import_uncached_override;
+}
+
 #include "NativeAdrenoSubmitDiagnostic.h"
 #include <cstdio>
 #include <cstring>
@@ -707,6 +718,77 @@ int main()
     }
     CHECK(native_adreno_submit_count() == native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0]);
     CHECK(native_adreno_submit_count() >= 1u);
+    /* R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + mapBo WB-IS coherence safety checks. */
+    {
+        const uint32_t saved_io = native_adreno_io_coherent;
+        const uint32_t saved_owned = native_adreno_owned_coherent;
+        const uint32_t saved_imp = native_adreno_import_rw_coherent;
+        native_adreno_io_coherent = 1;
+        native_adreno_owned_coherent = 1;
+        native_adreno_import_rw_coherent = 1;
+        test_import_uncached_override = false;
+
+        Path p; CHECK(exposed(p) == kIOReturnSuccess);
+        NativeAdrenoAbiParams q{};
+        /* Non-compositor client gets NativeAdrenoParamsImportRwCoherent when IO+owned+import-rw coherent. */
+        CHECK(p.client.query(&q) == kIOReturnSuccess);
+        CHECK((q.flags & NativeAdrenoParamsImportRwCoherent) != 0);
+
+        /* Render server (WindowServer/backboardd) NEVER receives NativeAdrenoParamsImportRwCoherent. */
+        p.client.setRenderServer(true);
+        CHECK(p.client.query(&q) == kIOReturnSuccess);
+        CHECK((q.flags & NativeAdrenoParamsImportRwCoherent) == 0);
+
+        void *task = reinterpret_cast<void *>(0x88);
+        NativeAdrenoAbiBoImport impReq{0x30000000, 8192};
+        NativeAdrenoAbiBoAllocReply impRep{};
+        CHECK(p.client.importBo(&impReq, task, &impRep) == kIOReturnSuccess && impRep.handle != 0);
+
+        /* Render server requesting WB-IS on RW import is refused with kIOReturnBadArgument. */
+        NativeAdrenoAbiBoMap mreq{impRep.handle, 0x808000, 3u, 1u, 3u, 0u};
+        NativeAdrenoAbiBoMapReply mrep{};
+        CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
+
+        /* Switch back to normal client: shareability!=3 refused, boot-arg off refused, io_coherent off refused. */
+        p.client.setRenderServer(false);
+        mreq.shareability = 2u;
+        CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
+        mreq.shareability = 3u;
+        native_adreno_import_rw_coherent = 0;
+        CHECK(p.client.query(&q) == kIOReturnSuccess && (q.flags & NativeAdrenoParamsImportRwCoherent) == 0);
+        CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
+        native_adreno_import_rw_coherent = 1;
+        native_adreno_io_coherent = 0;
+        CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
+        native_adreno_io_coherent = 1;
+
+        /* Normal client cached RW import with writeback=1, shareability=3 succeeds with 0 physical dc civac! */
+        const size_t phys_before = fixture.physical_calls;
+        CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnSuccess && mrep.iova == 0x808000);
+        CHECK(fixture.physical_calls == phys_before);
+        CHECK(p.vm.acquireImported() == kIOReturnSuccess);
+        CHECK(fixture.physical_calls == phys_before);
+
+        /* Uncached (WC / scanout) RW import MUST reject writeback=1 and succeed on writeback=0 fallback. */
+        test_import_uncached_override = true;
+        NativeAdrenoAbiBoImport impUnc{0x30010000, 8192};
+        NativeAdrenoAbiBoAllocReply uncRep{};
+        CHECK(p.client.importBo(&impUnc, task, &uncRep) == kIOReturnSuccess && uncRep.handle != 0);
+        NativeAdrenoAbiBoMap uncWb{uncRep.handle, 0x80c000, 3u, 1u, 3u, 0u};
+        CHECK(p.client.mapBo(&uncWb, &mrep) == kIOReturnBadArgument);
+        uncWb.writeback = 0u; uncWb.shareability = 2u;
+        CHECK(p.client.mapBo(&uncWb, &mrep) == kIOReturnSuccess);
+        test_import_uncached_override = false;
+
+        NativeAdrenoAbiBoFree f1{impRep.handle}, f2{uncRep.handle};
+        CHECK(p.client.freeBo(&f1) == kIOReturnSuccess);
+        CHECK(p.client.freeBo(&f2) == kIOReturnSuccess);
+        CHECK(p.client.close() == kIOReturnSuccess);
+        native_adreno_io_coherent = saved_io;
+        native_adreno_owned_coherent = saved_owned;
+        native_adreno_import_rw_coherent = saved_imp;
+        std::puts("PASS R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + WB-IS mapBo safety");
+    }
     std::printf("PASS: 1 complete user-client transaction with pre-submit wait, 1 CPU mapping lease block, 1 queue lifecycle block, 3 metadata refusals, 1 dispatched transaction, 6 dispatch size/argument refusals, 6 allocation refusals, 7 map refusals and 1 poisoned-commit retention case, 1 two-client shared-ring block with 8 scope/window refusals, 1 late-client first-scope block over software SMMU/CP peers\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */

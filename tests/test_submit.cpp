@@ -898,6 +898,100 @@ int main()
         std::puts("PASS M4.8 Component C display fence-watch hooks");
         }
     }
+    /* R5 Fix B: Two-phase unlocked completion cache maintenance (beginRetireCompleted -> unlock -> acquire -> finishRetireCompleted). */
+    {
+        Path p; CHECK(exposed(p) == kIOReturnSuccess);
+        NativeAdrenoMemory imp, extra;
+        void *task = reinterpret_cast<void *>(0x99);
+        CHECK(imp.importTask(task, 0x40000000, 8192, 36, 16384) == kIOReturnSuccess);
+        CHECK(extra.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+        uint64_t imp_h = 0, extra_h = 0;
+        CHECK(p.vm.map(&imp, 0, 0x804000, 3u, 0u, 2u, &imp_h) == kIOReturnSuccess);
+
+        /* Scoped manifest writing imp -> triggers WorkComplete dc civac. */
+        NativeAdrenoSubmitManifest mf{};
+        mf.has_manifest = true; mf.complete = true; mf.count = 1;
+        mf.entries[0] = {imp_h, 0u, 2u, 3u, 0u};
+        NativeAdrenoSubmitBuffer sb{p.handle, 0x800000, 64};
+        uint32_t f1 = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f1, &ringclock, &mf) == kIOReturnSuccess && f1 == 1);
+
+        /* Hardware completes fence f1, but defer_submit_acquire=true causes submit() to skip dc civac job. */
+        p.submit.setDeferSubmitAcquire(true);
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f1;
+        uint32_t f2 = 0;
+        NativeAdrenoSubmitManifest mf_ro{};
+        mf_ro.has_manifest = true; mf_ro.complete = true; mf_ro.count = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f2, &ringclock, &mf_ro) == kIOReturnSuccess && f2 == 2);
+        CHECK(p.submit.outstanding() == 2); /* f1 deferred because it needs dc civac */
+
+        /* Now complete f2 (zero-maint) too, then run Phase 1: f2 retires inline, f1 is collected & pinned! */
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f2;
+        NativeAdrenoSubmit::RetireBatch batch{};
+        const size_t phys_before = fixture.physical_calls;
+        CHECK(p.submit.beginRetireCompleted(&batch) == kIOReturnSuccess);
+        CHECK(batch.inline_retired == 1);     /* f2 retired inline */
+        CHECK(batch.job_count == 1);          /* f1 collected for unlocked acquire */
+        CHECK(batch.acquire_count == 1);
+        CHECK(batch.acquires[0].vm == &p.vm && batch.acquires[0].vm_handle == imp_h);
+        CHECK(batch.acquires[0].memory == &imp && batch.acquires[0].offset == 0 && batch.acquires[0].bytes == 8192);
+        CHECK(fixture.physical_calls == phys_before); /* NO dc civac ran during Phase 1! */
+
+        /* Invariants while unlocked in Phase 1.5: */
+        CHECK(p.submit.isFenceRetiring(f1));
+        CHECK(p.submit.fencePending(f1));
+        uint32_t sub = 0, gret = 0, rret[2] = {};
+        CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == 0); /* clamped before f1! */
+        CHECK(p.vm.unmap(imp_h) == kIOReturnBusy);   /* maint_pins blocks unmap! */
+        CHECK(p.submit.wait(f1, &ringclock, 0) == kIOReturnBusy); /* wait() refuses double-retire */
+        CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess); /* skips retiring job */
+        CHECK(p.submit.outstanding() == 1);
+        /* Concurrent map causing potential VM growth while unlocked succeeds cleanly. */
+        CHECK(p.vm.map(&extra, 0, 0x808000, 1u, 0u, 2u, &extra_h) == kIOReturnSuccess);
+
+        /* Phase 1.5 unlocked acquireDeviceWrites(): */
+        batch.acquires[0].status = batch.acquires[0].memory->acquireDeviceWrites(
+            batch.acquires[0].offset, batch.acquires[0].bytes, NativeAdrenoPhaseComplete);
+        CHECK(batch.acquires[0].status == kIOReturnSuccess);
+        CHECK(fixture.physical_calls > phys_before);
+
+        /* Phase 2 finishRetireCompleted(): unpins, releases job, advances softwareFenceStatus & fencePending! */
+        CHECK(p.submit.finishRetireCompleted(batch) == kIOReturnSuccess);
+        CHECK(!p.submit.isFenceRetiring(f1));
+        CHECK(!p.submit.fencePending(f1));
+        CHECK(p.submit.outstanding() == 0);
+        CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == f2);
+        CHECK(p.vm.unmap(imp_h) == kIOReturnSuccess);   /* unpinned! */
+        CHECK(p.vm.unmap(extra_h) == kIOReturnSuccess);
+        CHECK(extra.release() == kIOReturnSuccess);
+        CHECK(imp.release() == kIOReturnSuccess);
+        CHECK(p.submit.detach() == kIOReturnSuccess);
+
+        /* Error path: failed acquireDeviceWrites still unpins maint_pins and clears retiring! */
+        {
+            Path p2; CHECK(exposed(p2) == kIOReturnSuccess);
+            NativeAdrenoMemory imp2;
+            CHECK(imp2.importTask(task, 0x40020000, 4096, 36, 16384) == kIOReturnSuccess);
+            uint64_t imp2_h = 0;
+            CHECK(p2.vm.map(&imp2, 0, 0x804000, 3u, 0u, 2u, &imp2_h) == kIOReturnSuccess);
+            NativeAdrenoSubmitManifest mf2{};
+            mf2.has_manifest = true; mf2.complete = true; mf2.count = 1;
+            mf2.entries[0] = {imp2_h, 0u, 1u, 3u, 0u};
+            NativeAdrenoSubmitBuffer sb2{p2.handle, 0x800000, 64};
+            uint32_t fe = 0;
+            CHECK(p2.submit.submit(&p2.vm, &sb2, 1, 1, &fe, &ringclock, &mf2) == kIOReturnSuccess);
+            fencemem[0] = p2.ring.writePointer(); fencemem[1] = fe;
+            NativeAdrenoSubmit::RetireBatch eb{};
+            CHECK(p2.submit.beginRetireCompleted(&eb) == kIOReturnSuccess && eb.acquire_count == 1);
+            eb.acquires[0].status = kIOReturnIOError;
+            CHECK(p2.submit.finishRetireCompleted(eb) != kIOReturnSuccess);
+            CHECK(!p2.submit.isFenceRetiring(fe));
+            CHECK(p2.submit.poisoned());
+            CHECK(p2.vm.poisoned());
+            CHECK(p2.vm.unmap(imp2_h) == kIOReturnNotReady);
+        }
+        std::puts("PASS R5 Fix B: two-phase unlocked completion acquire + maint_pins + error unpin");
+    }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
