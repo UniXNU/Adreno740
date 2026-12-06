@@ -263,7 +263,9 @@ public:
      * the scanout's prefix. False for everything else (a retired or unknown fence, a poisoned object), where wait() has the answer.
      * No side effect: the check of a waiter before it sleeps and of the completion pass that wakes it. */
     bool fencePending(uint32_t fence);
-    bool isFenceRetiring(uint32_t fence) const;
+    bool hasRetiringFenceAtOrBefore(uint32_t fence) const;
+    bool isFenceRetiring(uint32_t fence) const {return hasRetiringFenceAtOrBefore(fence);}
+    bool hasAnyRetiring() const;
     void setDeferSubmitAcquire(bool on) {defer_submit_acquire_=on;}
     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
     /* A word of ring `index`'s preemption record as the CPU sees it now (the CP saves the read pointer, info and errno there). */
@@ -327,6 +329,7 @@ public:
      * acquireDeviceWrites(), then calls finishRetireCompleted() back under g.lock. */
     IOReturn beginRetireCompleted(RetireBatch *batch);
     IOReturn finishRetireCompleted(const RetireBatch &batch);
+    void abortRetireBatch(RetireBatch &batch);
     /* Waits for every outstanding job in submission order and retires its references. */
     IOReturn waitAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* Polls the CP timestamp; on completion retires every buffer reference. A fence whose job was already retired (by

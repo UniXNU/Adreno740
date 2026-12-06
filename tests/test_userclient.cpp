@@ -759,8 +759,13 @@ int main()
         CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
         native_adreno_import_rw_coherent = 1;
         native_adreno_io_coherent = 0;
+        CHECK(p.client.query(&q) == kIOReturnSuccess && (q.flags & NativeAdrenoParamsImportRwCoherent) == 0);
         CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
         native_adreno_io_coherent = 1;
+        native_adreno_owned_coherent = 0;
+        CHECK(p.client.query(&q) == kIOReturnSuccess && (q.flags & NativeAdrenoParamsImportRwCoherent) == 0);
+        CHECK(p.client.mapBo(&mreq, &mrep) == kIOReturnBadArgument);
+        native_adreno_owned_coherent = 1;
 
         /* Normal client cached RW import with writeback=1, shareability=3 succeeds with 0 physical dc civac! */
         const size_t phys_before = fixture.physical_calls;

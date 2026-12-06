@@ -134,6 +134,7 @@ class NativeAdrenoVm final {
     size_t care_count_=0;
     size_t kind_count_[NativeAdrenoKindCount]{},kind_work_[NativeAdrenoKindCount]{};   /* mapped objects by kind, and those with WorkSubmit */
     size_t submit_skips_=0,complete_skips_=0;   /* the mappings a submission and a completion leave alone as coherent */
+    uint32_t vm_maint_pins_=0;                  /* total active maint_pins across mappings_ (O(1) submit conflict fastpath) */
     size_t reassert_count_=0;   /* M4.8 R1-3: live mappings with WorkReassert in care_ */
     uint32_t mode_=UINT32_MAX;
     uint32_t mode() const;
@@ -259,6 +260,8 @@ public:
         AcquireItem *out,size_t capacity,size_t *count);
     AcquireCollect collectAcquireFallback(uint64_t vm_next,AcquireItem *out,size_t capacity,size_t *count);
     IOReturn finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write_dec,IOReturn item_status);
+    void unpinAcquireItem(uint64_t vm_handle);
+    bool hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count) const;
     /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
                          int32_t owner_pid,bool is_ws);

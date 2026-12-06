@@ -931,7 +931,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireScoped(const Native
     }
     for(size_t i=0;i<local;++i) {
         Mapping *m=find(out[start+i].vm_handle);
-        if(m)++m->maint_pins;
+        if(m) {++m->maint_pins;++vm_maint_pins_;}
     }
     *count=start+local;
     return local?AcquireCollect::Collected:AcquireCollect::DoneInline;
@@ -982,7 +982,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t v
     }
     for(size_t i=0;i<local;++i) {
         Mapping *m=find(out[start+i].vm_handle);
-        if(m)++m->maint_pins;
+        if(m) {++m->maint_pins;++vm_maint_pins_;}
     }
     *count=start+local;
     return local?AcquireCollect::Collected:AcquireCollect::DoneInline;
@@ -991,12 +991,32 @@ IOReturn NativeAdrenoVm::finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write
 {
     Mapping *m=find(vm_handle);
     if(m) {
-        if(m->maint_pins)--m->maint_pins;
+        if(m->maint_pins) {--m->maint_pins;if(vm_maint_pins_)--vm_maint_pins_;}
         if(item_status==kIOReturnSuccess && gpu_write_dec)
             m->gpu_write_jobs=m->gpu_write_jobs>gpu_write_dec?m->gpu_write_jobs-gpu_write_dec:0;
     }
     if(item_status!=kIOReturnSuccess)return fail(ArmSmmu4KIoError);
     return kIOReturnSuccess;
+}
+void NativeAdrenoVm::unpinAcquireItem(uint64_t vm_handle)
+{
+    Mapping *m=find(vm_handle);
+    if(m && m->maint_pins) {--m->maint_pins;if(vm_maint_pins_)--vm_maint_pins_;}
+}
+bool NativeAdrenoVm::hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count) const
+{
+    if(!vm_maint_pins_)return false;
+    for(size_t i=0;i<ib_count;++i) {
+        const Mapping *m=find(ib_handles[i]);
+        if(!m || m->maint_pins || m->alias_peers || m->alias_flags)return true;
+    }
+    if(!manifest || !manifest->complete || alias_degraded_ || imported_aliases_owned_>0 ||
+       !maintainScoped() || maintainAll())return true;
+    for(uint32_t ei=0;ei<manifest->count;++ei) {
+        const Mapping *m=find(manifest->entries[ei].vm_handle);
+        if(!m || m->maint_pins || m->alias_peers || m->alias_flags)return true;
+    }
+    return false;
 }
 
 /* In-place heapsort of span indices into caller-owned scratch by (physical, bytes).

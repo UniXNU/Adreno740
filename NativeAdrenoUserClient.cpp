@@ -226,7 +226,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u)|
         NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
         (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|
-        (ownedCoherent() && importRwCoherentEnabled() && !render_server_?NativeAdrenoParamsImportRwCoherent:0u);
+        (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u);
     params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
@@ -356,8 +356,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
      * disabled via boot-arg, caller is render server (DPU scanout is non-coherent), backing pages are
      * non-cacheable/WC (ownerUncached), or shareability is not inner-shareable (3). */
     if(entry->memory.imported() && (permissions&2u) && request->writeback) {
-        if(!native_adreno_io_coherent || !importRwCoherentEnabled() || render_server_ ||
-            entry->memory.ownerUncached() || request->shareability!=3u)
+        if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)
             return kIOReturnBadArgument;
     }
     const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());

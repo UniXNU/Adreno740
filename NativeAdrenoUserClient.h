@@ -105,6 +105,7 @@ public:
     void setStatsSlot(uint32_t slot) {stats_slot_=slot<4?slot:4;}
     void setRenderServer(bool on) {render_server_=on;}
     bool isRenderServer() const {return render_server_;}
+    bool importRwCoherentAllowed() const {return ownedCoherent() && importRwCoherentEnabled() && !render_server_;}
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */
