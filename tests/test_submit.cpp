@@ -956,20 +956,17 @@ int main()
         CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess); /* neither f1 nor f2 retires while f1 retiring! */
         CHECK(p.submit.outstanding() == 2);
 
-        /* Finding #2: Concurrent submit() touching pinned BO OR lacking a complete scoped manifest MUST return kIOReturnBusy;
-         * submit() with a complete scoped manifest referencing only unrelated unpinned BOs succeeds! */
+        /* Findings #2/#101/#104: Any submit() (same-VM or cross-VM, owned or imported, scoped or fallback)
+         * MUST return kIOReturnBusy while unlocked dc civac is in flight so cross-VM owned<->imported physical
+         * aliases can NEVER run concurrent dc cvac / GPU DMA; runCore() retries via waitRetireIdleLocked(),
+         * while BoMap/unpinned ops stay 100% unlocked! */
         uint32_t f_conflict = 0;
         CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_conflict, &ringclock, &mf) == kIOReturnBusy);
         CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_conflict, &ringclock, nullptr) == kIOReturnBusy);
         NativeAdrenoSubmitManifest mf_ok{};
         mf_ok.has_manifest = true; mf_ok.complete = true; mf_ok.count = 1;
         mf_ok.entries[0] = {unpinned_h, 0u, 1u, 3u, 0u};
-        uint32_t f3 = 0;
-        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f3, &ringclock, &mf_ok) == kIOReturnSuccess && f3 == 3);
-
-        /* Finding #1 (#101): Cross-VM shared physical pages exclusion! Another VM with 0 local maint_pins
-         * touching an imported BO (or lacking a complete scoped manifest) MUST return kIOReturnBusy while
-         * f1 is retiring in p.vm, whereas an owned-BO-only scoped submit on vm2 stays unlocked! */
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_conflict, &ringclock, &mf_ok) == kIOReturnBusy);
         {
             NativeAdrenoTablePages tables2;
             ArmSmmu4KLiveArena arena2;
@@ -999,15 +996,13 @@ int main()
             NativeAdrenoSubmitManifest mf_imp2{};
             mf_imp2.has_manifest = true; mf_imp2.complete = true; mf_imp2.count = 1;
             mf_imp2.entries[0] = {imp2_h, 0u, 2u, 1u, 0u};
-            uint32_t f_xvm_busy = 0;
-            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, &mf_imp2) == kIOReturnBusy);
-            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, nullptr) == kIOReturnBusy);
             NativeAdrenoSubmitManifest mf_own2{};
             mf_own2.has_manifest = true; mf_own2.complete = true; mf_own2.count = 1;
             mf_own2.entries[0] = {own2_h, 0u, 1u, 3u, 0u};
-            CHECK(!vm2.hasPinnedConflict(&mf_own2, &ib2_h, 1, true));
-            CHECK(vm2.hasPinnedConflict(&mf_imp2, &ib2_h, 1, true));
-            CHECK(vm2.hasPinnedConflict(nullptr, &ib2_h, 1, true));
+            uint32_t f_xvm_busy = 0;
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, &mf_imp2) == kIOReturnBusy);
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, &mf_own2) == kIOReturnBusy);
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, nullptr) == kIOReturnBusy);
             CHECK(vm2.unmap(ib2_h) == kIOReturnSuccess);
             CHECK(vm2.unmap(imp2_h) == kIOReturnSuccess);
             CHECK(vm2.unmap(own2_h) == kIOReturnSuccess);
@@ -1035,14 +1030,16 @@ int main()
         CHECK(p.submit.finishRetireCompleted(batch) == kIOReturnSuccess);
         CHECK(!p.submit.hasAnyRetiring());
         CHECK(!p.submit.fencePending(f1));
-        CHECK(p.submit.outstanding() == 2); /* f2 and f3 remain */
+        CHECK(p.submit.outstanding() == 1); /* only f2 remains */
         NativeAdrenoSubmit::RetireBatch batch2{};
         CHECK(p.submit.beginRetireCompleted(&batch2) == kIOReturnSuccess);
         CHECK(batch2.inline_retired == 1 && batch2.job_count == 0 && batch2.acquire_count == 0);
         CHECK(!p.submit.fencePending(f2));
         CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == f2);
 
-        /* Complete f3 and retire it. */
+        /* Immediately after finishRetireCompleted clears retiring, submit() succeeds cleanly! */
+        uint32_t f3 = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f3, &ringclock, &mf_ok) == kIOReturnSuccess && f3 == 3);
         fencemem[0] = p.ring.writePointer(); fencemem[1] = f3;
         CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess);
         CHECK(p.submit.outstanding() == 0);
