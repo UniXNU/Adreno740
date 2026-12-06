@@ -881,7 +881,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         if(!known)handles[handle_count++]=buffer.handle;
     }
     /* Never run publishForDevice() (dc cvac) or enqueue GPU DMA over a BO/VM pinned by unlocked dc civac. */
-    if(vm_->hasPinnedConflict(manifest,handles,handle_count))return kIOReturnBusy;
+    if(vm_->hasPinnedConflict(manifest,handles,handle_count,hasAnyRetiring()))return kIOReturnBusy;
     IOReturn swept=retireCompleted(defer_submit_acquire_);
     if(swept)return nativeAdrenoSubmitRejected(swept,NativeAdrenoSubmitRetirement);
     if(defer_submit_acquire_ && outstanding()>=64) {

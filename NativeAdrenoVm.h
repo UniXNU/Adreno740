@@ -261,7 +261,7 @@ public:
     AcquireCollect collectAcquireFallback(uint64_t vm_next,AcquireItem *out,size_t capacity,size_t *count);
     IOReturn finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write_dec,IOReturn item_status);
     void unpinAcquireItem(uint64_t vm_handle);
-    bool hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count) const;
+    bool hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count,bool cross_vm_retiring=false) const;
     /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
                          int32_t owner_pid,bool is_ws);

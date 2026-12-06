@@ -967,6 +967,53 @@ int main()
         uint32_t f3 = 0;
         CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f3, &ringclock, &mf_ok) == kIOReturnSuccess && f3 == 3);
 
+        /* Finding #1 (#101): Cross-VM shared physical pages exclusion! Another VM with 0 local maint_pins
+         * touching an imported BO (or lacking a complete scoped manifest) MUST return kIOReturnBusy while
+         * f1 is retiring in p.vm, whereas an owned-BO-only scoped submit on vm2 stays unlocked! */
+        {
+            NativeAdrenoTablePages tables2;
+            ArmSmmu4KLiveArena arena2;
+            ArmSmmu4KLiveState state2{};
+            ArmSmmu4KLiveVisibility vis2;
+            CHECK(NativeAdrenoPrepareSmmuMemory(&tables2, 32, 40, 0x800000, 65536, 0, 16, &arena2, &state2, &vis2) == kIOReturnSuccess);
+            state2.detached = 1;
+            state2.context_offset = p.state.context_offset;
+            ArmSmmu4KContextConfig ctx2 = context;
+            ctx2.lower = &arena2.config;
+            ctx2.lower_tables = &state2.tables;
+            ctx2.asid = 2;
+            ctx2.ttbr0_switched = 1;
+            NativeAdrenoVmRegion lower2 = {&tables2, &arena2, &state2};
+            NativeAdrenoVm vm2;
+            vm2.keepStreamsOnFailure();
+            CHECK(vm2.attach(&smmuio, &ctx2, &streams, &lower2, nullptr, 32, 1000) == kIOReturnSuccess);
+            NativeAdrenoMemory ib2, imp2, own2;
+            CHECK(ib2.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+            CHECK(imp2.importTask(task, 0x40000000, 8192, 36, 16384) == kIOReturnSuccess);
+            CHECK(own2.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+            uint64_t ib2_h = 0, imp2_h = 0, own2_h = 0;
+            CHECK(vm2.map(&ib2, 0, 0x800000, 1u, 0u, 2u, &ib2_h) == kIOReturnSuccess);
+            CHECK(vm2.map(&imp2, 0, 0x804000, 3u, 0u, 2u, &imp2_h) == kIOReturnSuccess);
+            CHECK(vm2.map(&own2, 0, 0x808000, 3u, 0u, 2u, &own2_h) == kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer sb2{ib2_h, 0x800000, 64};
+            NativeAdrenoSubmitManifest mf_imp2{};
+            mf_imp2.has_manifest = true; mf_imp2.complete = true; mf_imp2.count = 1;
+            mf_imp2.entries[0] = {imp2_h, 0u, 2u, 1u, 0u};
+            uint32_t f_xvm_busy = 0;
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, &mf_imp2) == kIOReturnBusy);
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, nullptr) == kIOReturnBusy);
+            NativeAdrenoSubmitManifest mf_own2{};
+            mf_own2.has_manifest = true; mf_own2.complete = true; mf_own2.count = 1;
+            mf_own2.entries[0] = {own2_h, 0u, 1u, 3u, 0u};
+            CHECK(!vm2.hasPinnedConflict(&mf_own2, &ib2_h, 1, true));
+            CHECK(vm2.hasPinnedConflict(&mf_imp2, &ib2_h, 1, true));
+            CHECK(vm2.hasPinnedConflict(nullptr, &ib2_h, 1, true));
+            CHECK(vm2.unmap(ib2_h) == kIOReturnSuccess);
+            CHECK(vm2.unmap(imp2_h) == kIOReturnSuccess);
+            CHECK(vm2.unmap(own2_h) == kIOReturnSuccess);
+            CHECK(vm2.detach() == kIOReturnSuccess);
+        }
+
         /* Concurrent map causing potential VM growth while unlocked succeeds cleanly. */
         CHECK(p.vm.map(&extra, 0, 0x808000, 1u, 0u, 2u, &extra_h) == kIOReturnSuccess);
 

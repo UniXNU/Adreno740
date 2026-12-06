@@ -1003,18 +1003,20 @@ void NativeAdrenoVm::unpinAcquireItem(uint64_t vm_handle)
     Mapping *m=find(vm_handle);
     if(m && m->maint_pins) {--m->maint_pins;if(vm_maint_pins_)--vm_maint_pins_;}
 }
-bool NativeAdrenoVm::hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count) const
+bool NativeAdrenoVm::hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count,bool cross_vm_retiring) const
 {
-    if(!vm_maint_pins_)return false;
+    if(!vm_maint_pins_ && !cross_vm_retiring)return false;
     for(size_t i=0;i<ib_count;++i) {
         const Mapping *m=find(ib_handles[i]);
-        if(!m || m->maint_pins || m->alias_peers || m->alias_flags)return true;
+        if(!m || m->maint_pins || m->alias_peers || m->alias_flags ||
+           (cross_vm_retiring && m->memory && m->memory->imported()))return true;
     }
     if(!manifest || !manifest->complete || alias_degraded_ || imported_aliases_owned_>0 ||
        !maintainScoped() || maintainAll())return true;
     for(uint32_t ei=0;ei<manifest->count;++ei) {
         const Mapping *m=find(manifest->entries[ei].vm_handle);
-        if(!m || m->maint_pins || m->alias_peers || m->alias_flags)return true;
+        if(!m || m->maint_pins || m->alias_peers || m->alias_flags ||
+           (cross_vm_retiring && m->memory && m->memory->imported()))return true;
     }
     return false;
 }
