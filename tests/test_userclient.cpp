@@ -774,15 +774,38 @@ int main()
         CHECK(p.vm.acquireImported() == kIOReturnSuccess);
         CHECK(fixture.physical_calls == phys_before);
 
-        /* Uncached (WC / scanout) RW import MUST reject writeback=1 and succeed on writeback=0 fallback. */
+        /* R6: Both normal client and render_server_ advertise NativeAdrenoParamsImportUncachedProbe. */
+        CHECK((q.flags & NativeAdrenoParamsImportUncachedProbe) != 0);
+        p.client.setRenderServer(true);
+        CHECK(p.client.query(&q) == kIOReturnSuccess && (q.flags & NativeAdrenoParamsImportUncachedProbe) != 0);
+        p.client.setRenderServer(false);
+
+        /* Cached RW import MUST reject NativeAdrenoMapFlagRequireUncached with kIOReturnUnsupported without mapping! */
+        NativeAdrenoAbiBoImport impCached2{0x30020000, 8192};
+        NativeAdrenoAbiBoAllocReply cached2Rep{};
+        CHECK(p.client.importBo(&impCached2, task, &cached2Rep) == kIOReturnSuccess && cached2Rep.handle != 0);
+        NativeAdrenoAbiBoMap probeCached{cached2Rep.handle, 0x80c000, 3u, 0u, 2u, NativeAdrenoMapFlagRequireUncached};
+        CHECK(p.client.mapBo(&probeCached, &mrep) == kIOReturnUnsupported);
+        /* Invalid flag combinations on RequireUncached (wb=1, sh=3, RO, unknown reserved=2) -> kIOReturnBadArgument. */
+        probeCached.writeback = 1u; CHECK(p.client.mapBo(&probeCached, &mrep) == kIOReturnBadArgument);
+        probeCached.writeback = 0u; probeCached.shareability = 3u; CHECK(p.client.mapBo(&probeCached, &mrep) == kIOReturnBadArgument);
+        probeCached.shareability = 2u; probeCached.permissions = 1u; CHECK(p.client.mapBo(&probeCached, &mrep) == kIOReturnBadArgument);
+        probeCached.permissions = 3u; probeCached.reserved = 2u; CHECK(p.client.mapBo(&probeCached, &mrep) == kIOReturnBadArgument);
+        NativeAdrenoAbiBoFree fc2{cached2Rep.handle};
+        CHECK(p.client.freeBo(&fc2) == kIOReturnSuccess);
+
+        /* Uncached (WC / scanout) RW import MUST reject writeback=1 and succeed with NativeAdrenoMapFlagRequireUncached
+         * (keeping pristine 4K-aligned iova and non-coherent wb=0/sh=2 SMMU PTE), for BOTH normal client and render server! */
         test_import_uncached_override = true;
         NativeAdrenoAbiBoImport impUnc{0x30010000, 8192};
         NativeAdrenoAbiBoAllocReply uncRep{};
         CHECK(p.client.importBo(&impUnc, task, &uncRep) == kIOReturnSuccess && uncRep.handle != 0);
         NativeAdrenoAbiBoMap uncWb{uncRep.handle, 0x80c000, 3u, 1u, 3u, 0u};
         CHECK(p.client.mapBo(&uncWb, &mrep) == kIOReturnBadArgument);
-        uncWb.writeback = 0u; uncWb.shareability = 2u;
-        CHECK(p.client.mapBo(&uncWb, &mrep) == kIOReturnSuccess);
+        p.client.setRenderServer(true);
+        NativeAdrenoAbiBoMap uncProbe{uncRep.handle, 0x80c000, 3u, 0u, 2u, NativeAdrenoMapFlagRequireUncached};
+        CHECK(p.client.mapBo(&uncProbe, &mrep) == kIOReturnSuccess && mrep.iova == 0x80c000);
+        p.client.setRenderServer(false);
         test_import_uncached_override = false;
 
         NativeAdrenoAbiBoFree f1{impRep.handle}, f2{uncRep.handle};
