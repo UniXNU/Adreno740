@@ -32,6 +32,7 @@
 
 extern "C" void proc_selfname(char *, int);
 extern "C" int proc_selfpid(void);
+extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));
 /* Submission callers hold g.lock. Keep the first failures outside the rolling
  * trace so a later snapshot still identifies the rejected IB. */
 extern "C" {
@@ -312,8 +313,29 @@ struct Published {
      * gpu-fence-wake=0, a waiter pauses on the board's clock instead. */
     volatile bool interrupts=false;
     bool wake_by_interrupt=true;
+    bool retire_in_flight=false;
     uint32_t fault_epoch=0;
 } g;
+/* Two-phase unlocked completion cache maintenance counters: [0] unlocked batches, [1] acquired items,
+ * [2] lock-sleeps waiting for in-flight retire, [3] inline zero-maint retires. */
+extern "C" {volatile uint64_t native_adreno_retire_unlocked[4];}
+static void waitRetireIdleLocked()
+{
+    while(g.retire_in_flight) {
+        native_adreno_retire_unlocked[2]=native_adreno_retire_unlocked[2]+1;
+        IOLockSleep(g.lock,&g.retire_in_flight,THREAD_UNINT);
+    }
+}
+/* Bounded wait for caller-timed WaitFence paths: returns true iff g.retire_in_flight cleared before deadline. */
+static bool waitRetireIdleLockedDeadline(uint64_t deadline_abs)
+{
+    while(g.retire_in_flight) {
+        native_adreno_retire_unlocked[2]=native_adreno_retire_unlocked[2]+1;
+        if(IOLockSleepDeadline(g.lock,&g.retire_in_flight,deadline_abs,THREAD_UNINT)==THREAD_TIMED_OUT)
+            return !g.retire_in_flight;
+    }
+    return true;
+}
 /* M4.9 R2-1: Publish software-retired fence & status snapshot to the global RO status page.
  * MUST be called under g.lock strictly AFTER retireCompleted()/release(*job)/acquireImportedScoped(). */
 static void publishSharedStatus()
@@ -345,22 +367,51 @@ static void publishSharedStatus()
  * buffers and looks at the switch between the two rings again: a ring that went idle leaves the CP to the other ring's queued work, and
  * a switch the CP finished is completed here even when its own handler found the lock busy. Then every waiter whose fence the CP has
  * written is woken. Runs on a thread (it takes the driver's lock), never in the interrupt. */
+static uint32_t wakeReadyWaitersLocked()
+{
+    uint32_t woken=0;
+    IOLockLock(g.wake_lock);
+    for(FenceWaiter *w=g.waiters;w;w=w->next)
+        if(w->armed && !g.submit->fencePending(w->fence)) {w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);}
+    IOLockUnlock(g.wake_lock);
+    return woken;
+}
 void fencePass(bool periodic)
 {
     if(!g.published || !g.submit || !g.wake_lock)return;
     uint32_t woken=0;
     IOLockLock(g.lock);
+    waitRetireIdleLocked();
+    g.submit->setDeferSubmitAcquire(g.interrupts && g.wake_by_interrupt);
     const NativeAdrenoPreemptStats before=g.submit->preemptStats();
-    (void)g.submit->retireCompleted();
+    for(;;) {
+        NativeAdrenoSubmit::RetireBatch batch{};
+        const IOReturn st=g.submit->beginRetireCompleted(&batch);
+        if(batch.inline_retired)
+            native_adreno_retire_unlocked[3]=native_adreno_retire_unlocked[3]+batch.inline_retired;
+        if(st || !batch.acquire_count)break;
+        g.retire_in_flight=true;
+        native_adreno_retire_unlocked[0]=native_adreno_retire_unlocked[0]+1;
+        native_adreno_retire_unlocked[1]=native_adreno_retire_unlocked[1]+batch.acquire_count;
+        IOLockUnlock(g.lock);
+        for(size_t i=0;i<batch.acquire_count;++i) {
+            auto &it=batch.acquires[i];
+            it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
+        }
+        IOLockLock(g.lock);
+        (void)g.submit->finishRetireCompleted(batch);
+        publishSharedStatus();
+        g.retire_in_flight=false;
+        IOLockWakeup(g.lock,&g.retire_in_flight,false);
+        woken+=wakeReadyWaitersLocked();
+        if(!batch.more)break;
+    }
     publishSharedStatus();
+    woken+=wakeReadyWaitersLocked();
     const NativeAdrenoPreemptStats after=g.submit->preemptStats();
-    IOLockLock(g.wake_lock);
-    for(FenceWaiter *w=g.waiters;w;w=w->next)
-        if(w->armed && !g.submit->fencePending(w->fence)) {w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);}
     native_adreno_fence_wake[2]=native_adreno_fence_wake[2]+1;
     native_adreno_fence_wake[periodic?6:3]=native_adreno_fence_wake[periodic?6:3]+woken;
     native_adreno_fence_wake[7]=native_adreno_fence_wake[7]+(after.triggers-before.triggers)+(after.completed-before.completed);
-    IOLockUnlock(g.wake_lock);
     IOLockUnlock(g.lock);
 }
 void fenceCall(thread_call_param_t,thread_call_param_t) {fencePass(false);}
@@ -407,6 +458,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
     for(;;) {
         IOSleep(500);
         IOLockLock(g.lock);
+        waitRetireIdleLocked();
         bool hung=false;
         const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;
         static IOReturn last_check=0;
@@ -681,6 +733,7 @@ bool AGXDeviceUserClient::mount(bool kernel)
             for(unsigned i=1;!server && row==4 && i<4;++i)if(!g.rows[i])row=i;
             if(row<4)g.rows[row]=true;
             core->setStatsSlot(row);
+            core->setRenderServer(server);
             core_=core;core=nullptr;space_=space;space=nullptr;row_=row;kernel_=kernel;live_=true;ok=true;
             if(kernel)g.kernel_client=true;
             ++g.opened;
@@ -756,6 +809,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     if(glSurfaceOnly_)releaseGlSurfaceState();
     dropViews(0);
     IOLockLock(g.lock);
+    waitRetireIdleLocked();
     IOReturn status=kIOReturnSuccess;
     AGXDeviceUserClient *mailbox=nullptr;
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;gMailboxMapped=false;}
@@ -993,7 +1047,22 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(waited>=timeout_us || !fencePending(poll.fence)) {
                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
                 lockTimed(lockWait);
-                status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;
+                bool retiring_timeout=false;
+                if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence))) {
+                    const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-began;
+                    if(!timeout_us || elapsed>=timeout_us) {
+                        retiring_timeout=true;
+                    } else {
+                        const uint64_t left=timeout_us-elapsed;
+                        uint64_t dl=0;
+                        clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
+                        (void)waitRetireIdleLockedDeadline(dl);
+                        if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence)))
+                            retiring_timeout=true;
+                    }
+                }
+                status=retiring_timeout?kIOReturnTimeout:(connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady);
+                if(status==kIOReturnBusy)status=kIOReturnTimeout;
                 publishSharedStatus();
                 unlockTimed(lockWait);
                 polled=true;
@@ -1017,7 +1086,22 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(!g.clock.idle || g.clock.idle(g.clock.cookie)) {
                 if(!polled) {
                     lockTimed(lockWait);
-                    status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;
+                    bool retiring_timeout=false;
+                    if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence))) {
+                        const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-began;
+                        if(!timeout_us || elapsed>=timeout_us) {
+                            retiring_timeout=true;
+                        } else {
+                            const uint64_t left=timeout_us-elapsed;
+                            uint64_t dl=0;
+                            clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
+                            (void)waitRetireIdleLockedDeadline(dl);
+                            if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence)))
+                                retiring_timeout=true;
+                        }
+                    }
+                    status=retiring_timeout?kIOReturnTimeout:(connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady);
+                    if(status==kIOReturnBusy)status=kIOReturnTimeout;
                     publishSharedStatus();
                     unlockTimed(lockWait);
                     waited=g.clock.now_us(g.clock.cookie)-began;
@@ -1068,7 +1152,34 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         /* Offered for every BoAlloc, held or not: allocateSystem then knows it runs under the lock and leaves the pool alone. */
         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
         if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
+        const bool is_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest);
         status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
+        if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
+            NativeAdrenoAbiWaitFence wf{};
+            if(input && input_size==sizeof(wf))memcpy(&wf,input,sizeof(wf));
+            const uint64_t wf_us=wf.timeout_ns/1000;
+            if(!wf_us) {
+                status=kIOReturnTimeout;
+            } else {
+                uint64_t dl=0;
+                clock_interval_to_deadline(wf_us>UINT32_MAX?UINT32_MAX:uint32_t(wf_us),NSEC_PER_USEC,&dl);
+                (void)waitRetireIdleLockedDeadline(dl);
+                if(!connection->live_)status=kIOReturnNotReady;
+                else if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(wf.fence)))status=kIOReturnTimeout;
+                else status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
+                if(status==kIOReturnBusy)status=kIOReturnTimeout;
+            }
+        } else {
+            const bool retry_retire_busy=(freeing || is_submit || method==NativeAdrenoMethodCloseQueue);
+            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
+                if(freeing)connection->core_->collectFreedPages(nullptr);
+                waitRetireIdleLocked();
+                if(connection->live_) {
+                    if(freeing)connection->core_->collectFreedPages(&freed);
+                    status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
+                } else status=kIOReturnNotReady;
+            }
+        }
         if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodWaitFence)
             publishSharedStatus();
         if(connection->live_)connection->core_->offerSystemPages(nullptr);
@@ -1079,6 +1190,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         spans=native_adreno_bo_memory[1]-spans;
         dispatched=mach_absolute_time();
         unlockTimed(lockWait);
+        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&
+           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
+           &sheng_sched_note_gpu_client_thread)
+            sheng_sched_note_gpu_client_thread();
         const bool taken=offered && !pages.held();
         NativeAdrenoMemory::discardSystem(&pages);
         if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}

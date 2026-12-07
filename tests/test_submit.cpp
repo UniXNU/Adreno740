@@ -17,10 +17,16 @@ extern volatile uint32_t native_adreno_switch_timeouts;
 }
 static bool test_boot_aging_set=false;
 static uint32_t test_boot_aging_val=0;
+static bool test_boot_min_slice_set=false;
+static uint32_t test_boot_min_slice_val=0;
 extern "C" boolean_t PE_parse_boot_argn(const char *name,void *out,int len)
 {
     if(test_boot_aging_set && name && std::strcmp(name,"gpu-preempt-aging-us")==0 && out && len>=(int)sizeof(uint32_t)) {
         std::memcpy(out,&test_boot_aging_val,sizeof(uint32_t));
+        return 1;
+    }
+    if(test_boot_min_slice_set && name && std::strcmp(name,"gpu-preempt-min-slice-us")==0 && out && len>=(int)sizeof(uint32_t)) {
+        std::memcpy(out,&test_boot_min_slice_val,sizeof(uint32_t));
         return 1;
     }
     return 0;
@@ -441,8 +447,22 @@ int main()
         cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());fencemem[1]=second;CHECK(p.submit.retireCompleted()==0);
         p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&first,&ringclock)==0);
         cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+        // Verify default 1200 us Ring 1 minimum slice holds Ring 1 until 1200 us elapses when Ring 0 was idle on entry.
+        {
+            uint32_t probe_high=0;
+            clock_us+=500; // within 1200 us min slice -> Ring 0 waits
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&probe_high,&ringclock)==0);
+            CHECK(cp.regs[0x08a0]==0x340); // no immediate preempt ping-pong during 1200 us slice
+            clock_us+=800; // > 1200 us -> Ring 0 preempts cleanly
+            CHECK(p.submit.retireCompleted()==0 && cp.regs[0x08a0]==0x341);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+            fencemem[0]=p.ring.writePointer();fencemem[1]=probe_high;
+            CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==1);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+        }
         // Another ring can advance beyond the small fence-history table while this job remains pending.
         for(unsigned i=0;i<8193;++i) {
+            clock_us+=1500;
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&second,&ringclock)==0);
             cp.regs[0x08a0]=0x340;(void)p.submit.preemptIrq();
             fencemem[0]=p.ring.writePointer();fencemem[1]=second;
@@ -680,7 +700,8 @@ int main()
             for(uint32_t r:cp.writes)if(r==0x0807)wrote_wptr=true;
             CHECK(!wrote_wptr && p.submit.preemptStats().restored_wptr==0);
             CHECK(gmu.vals.size()==2 && gmu.vals[0]==1 && gmu.vals[1]==0 && cp.barriers>b_before && cp.barriers>gmu.barriers_at[1]);
-            /* Work queued on incoming ring during an in-flight switch still restores WPTR once on completion. */
+            /* Work queued on incoming ring during an in-flight switch still restores WPTR once on completion (past 1200 us min slice). */
+            clock_us+=1500;
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf1,&ringclock)==0);
             CHECK((cp.regs[0x08a0]&1) && !p.ring.restorePending());
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf2,&ringclock)==0);
@@ -688,6 +709,19 @@ int main()
             cp.writes.clear();cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
             wrote_wptr=false;for(uint32_t r:cp.writes)if(r==0x0807)wrote_wptr=true;
             CHECK(wrote_wptr && !p.ring.restorePending() && cp.regs[0x0807]==p.ring.writePointer() && p.submit.preemptStats().restored_wptr==1);
+        }
+        /* 2b. gpu-preempt-min-slice-us=0 rollback restores immediate Ring 0 preemption at 0 us. */
+        {
+            test_boot_min_slice_set=true;test_boot_min_slice_val=0;
+            Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0,hf=0;
+            clock_us=10;
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==0);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf,&ringclock)==0);
+            CHECK((cp.regs[0x08a0]&1)!=0); // immediate switch back with min-slice=0
+            test_boot_min_slice_set=false;
         }
         /* 3. Idle-stuck ring 1 -> ring 0 Subcase A: bare 5-dword CP_CONTEXT_SWITCH_YIELD appended at 10 ms. */
         {
@@ -863,6 +897,173 @@ int main()
         native_adreno_disarm_display_watch();
         std::puts("PASS M4.8 Component C display fence-watch hooks");
         }
+    }
+    /* R5 Fix B: Two-phase unlocked completion cache maintenance (strict per-ring order, DMA/cache exclusion, abort cleanup, jobs_-full deferral). */
+    {
+        Path p; CHECK(exposed(p) == kIOReturnSuccess);
+        NativeAdrenoMemory imp, extra, unpinned;
+        void *task = reinterpret_cast<void *>(0x99);
+        CHECK(imp.importTask(task, 0x40000000, 8192, 36, 16384) == kIOReturnSuccess);
+        CHECK(extra.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+        CHECK(unpinned.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+        uint64_t imp_h = 0, extra_h = 0, unpinned_h = 0;
+        CHECK(p.vm.map(&imp, 0, 0x804000, 3u, 0u, 2u, &imp_h) == kIOReturnSuccess);
+        CHECK(p.vm.map(&unpinned, 0, 0x80c000, 3u, 0u, 2u, &unpinned_h) == kIOReturnSuccess);
+
+        /* Scoped manifest writing imp -> triggers WorkComplete dc civac. */
+        NativeAdrenoSubmitManifest mf{};
+        mf.has_manifest = true; mf.complete = true; mf.count = 1;
+        mf.entries[0] = {imp_h, 0u, 2u, 3u, 0u};
+        NativeAdrenoSubmitBuffer sb{p.handle, 0x800000, 64};
+        uint32_t f1 = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f1, &ringclock, &mf) == kIOReturnSuccess && f1 == 1);
+
+        /* Hardware completes fence f1, but defer_submit_acquire=true causes submit() to skip dc civac job. */
+        p.submit.setDeferSubmitAcquire(true);
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f1;
+        uint32_t f2 = 0;
+        NativeAdrenoSubmitManifest mf_ro{};
+        mf_ro.has_manifest = true; mf_ro.complete = true; mf_ro.count = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f2, &ringclock, &mf_ro) == kIOReturnSuccess && f2 == 2);
+        CHECK(p.submit.outstanding() == 2); /* f1 deferred because it needs dc civac */
+
+        /* Finding #1: Complete f2 too, then run Phase 1. Strict per-ring ordering MUST NOT retire f2 inline ahead of retiring f1! */
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f2;
+        NativeAdrenoSubmit::RetireBatch batch{};
+        const size_t phys_before = fixture.physical_calls;
+        CHECK(p.submit.beginRetireCompleted(&batch) == kIOReturnSuccess);
+        CHECK(batch.inline_retired == 0);     /* f2 MUST stay blocked behind f1 on ring 0! */
+        CHECK(batch.more == true);            /* signals fencePass() to run another pass for f2 */
+        CHECK(batch.job_count == 1);          /* f1 collected for unlocked acquire */
+        CHECK(batch.acquire_count == 1);
+        CHECK(batch.acquires[0].vm == &p.vm && batch.acquires[0].vm_handle == imp_h);
+        CHECK(batch.acquires[0].memory == &imp && batch.acquires[0].offset == 0 && batch.acquires[0].bytes == 8192);
+        CHECK(fixture.physical_calls == phys_before); /* NO dc civac ran during Phase 1! */
+
+        /* Invariants while unlocked in Phase 1.5 (Findings #1, #2): */
+        CHECK(p.submit.hasAnyRetiring());
+        CHECK(p.submit.hasRetiringFenceAtOrBefore(f1));
+        CHECK(p.submit.hasRetiringFenceAtOrBefore(f2)); /* f2 > f1 on same ring MUST report retiring! */
+        CHECK(!p.submit.hasRetiringFenceAtOrBefore(f2 + 10)); /* bogus future fence is NOT retiring */
+        CHECK(p.submit.fencePending(f1));
+        CHECK(p.submit.fencePending(f2));
+        uint32_t sub = 0, gret = 0, rret[2] = {};
+        CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == 0); /* clamped before f1! */
+        CHECK(p.vm.unmap(imp_h) == kIOReturnBusy);   /* maint_pins blocks unmap! */
+        CHECK(p.submit.wait(f1, &ringclock, 0) == kIOReturnBusy);
+        CHECK(p.submit.wait(f2, &ringclock, 0) == kIOReturnBusy); /* wait(f2) refuses while f1 is retiring! */
+        CHECK(p.submit.observeFence(f2, &ringclock, 0) == kIOReturnBusy);
+        CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess); /* neither f1 nor f2 retires while f1 retiring! */
+        CHECK(p.submit.outstanding() == 2);
+
+        /* Findings #2/#101/#104: Any submit() (same-VM or cross-VM, owned or imported, scoped or fallback)
+         * MUST return kIOReturnBusy while unlocked dc civac is in flight so cross-VM owned<->imported physical
+         * aliases can NEVER run concurrent dc cvac / GPU DMA; runCore() retries via waitRetireIdleLocked(),
+         * while BoMap/unpinned ops stay 100% unlocked! */
+        uint32_t f_conflict = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_conflict, &ringclock, &mf) == kIOReturnBusy);
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_conflict, &ringclock, nullptr) == kIOReturnBusy);
+        NativeAdrenoSubmitManifest mf_ok{};
+        mf_ok.has_manifest = true; mf_ok.complete = true; mf_ok.count = 1;
+        mf_ok.entries[0] = {unpinned_h, 0u, 1u, 3u, 0u};
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_conflict, &ringclock, &mf_ok) == kIOReturnBusy);
+        {
+            NativeAdrenoTablePages tables2;
+            ArmSmmu4KLiveArena arena2;
+            ArmSmmu4KLiveState state2{};
+            ArmSmmu4KLiveVisibility vis2;
+            CHECK(NativeAdrenoPrepareSmmuMemory(&tables2, 32, 40, 0x800000, 65536, 0, 16, &arena2, &state2, &vis2) == kIOReturnSuccess);
+            state2.detached = 1;
+            state2.context_offset = p.state.context_offset;
+            ArmSmmu4KContextConfig ctx2 = context;
+            ctx2.lower = &arena2.config;
+            ctx2.lower_tables = &state2.tables;
+            ctx2.asid = 2;
+            ctx2.ttbr0_switched = 1;
+            NativeAdrenoVmRegion lower2 = {&tables2, &arena2, &state2};
+            NativeAdrenoVm vm2;
+            vm2.keepStreamsOnFailure();
+            CHECK(vm2.attach(&smmuio, &ctx2, &streams, &lower2, nullptr, 32, 1000) == kIOReturnSuccess);
+            NativeAdrenoMemory ib2, imp2, own2;
+            CHECK(ib2.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+            CHECK(imp2.importTask(task, 0x40000000, 8192, 36, 16384) == kIOReturnSuccess);
+            CHECK(own2.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+            uint64_t ib2_h = 0, imp2_h = 0, own2_h = 0;
+            CHECK(vm2.map(&ib2, 0, 0x800000, 1u, 0u, 2u, &ib2_h) == kIOReturnSuccess);
+            CHECK(vm2.map(&imp2, 0, 0x804000, 3u, 0u, 2u, &imp2_h) == kIOReturnSuccess);
+            CHECK(vm2.map(&own2, 0, 0x808000, 3u, 0u, 2u, &own2_h) == kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer sb2{ib2_h, 0x800000, 64};
+            NativeAdrenoSubmitManifest mf_imp2{};
+            mf_imp2.has_manifest = true; mf_imp2.complete = true; mf_imp2.count = 1;
+            mf_imp2.entries[0] = {imp2_h, 0u, 2u, 1u, 0u};
+            NativeAdrenoSubmitManifest mf_own2{};
+            mf_own2.has_manifest = true; mf_own2.complete = true; mf_own2.count = 1;
+            mf_own2.entries[0] = {own2_h, 0u, 1u, 3u, 0u};
+            uint32_t f_xvm_busy = 0;
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, &mf_imp2) == kIOReturnBusy);
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, &mf_own2) == kIOReturnBusy);
+            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, nullptr) == kIOReturnBusy);
+            CHECK(vm2.unmap(ib2_h) == kIOReturnSuccess);
+            CHECK(vm2.unmap(imp2_h) == kIOReturnSuccess);
+            CHECK(vm2.unmap(own2_h) == kIOReturnSuccess);
+            CHECK(vm2.detach() == kIOReturnSuccess);
+        }
+
+        /* Concurrent map causing potential VM growth while unlocked succeeds cleanly. */
+        CHECK(p.vm.map(&extra, 0, 0x808000, 1u, 0u, 2u, &extra_h) == kIOReturnSuccess);
+
+        /* Finding #3: Verify abortRetireBatch cleanly unwinds maint_pins & job.retiring without leaking or poisoning! */
+        p.submit.abortRetireBatch(batch);
+        CHECK(!p.submit.hasAnyRetiring());
+        CHECK(!p.submit.hasRetiringFenceAtOrBefore(f1));
+        /* Re-run beginRetireCompleted now that f1 is unpinned -> cleanly collects f1 again! */
+        CHECK(p.submit.beginRetireCompleted(&batch) == kIOReturnSuccess);
+        CHECK(batch.job_count == 1 && batch.acquire_count == 1 && batch.more == true);
+
+        /* Phase 1.5 unlocked acquireDeviceWrites(): */
+        batch.acquires[0].status = batch.acquires[0].memory->acquireDeviceWrites(
+            batch.acquires[0].offset, batch.acquires[0].bytes, NativeAdrenoPhaseComplete);
+        CHECK(batch.acquires[0].status == kIOReturnSuccess);
+        CHECK(fixture.physical_calls > phys_before);
+
+        /* Phase 2 finishRetireCompleted(): unpins & releases f1; then second pass retires f2 inline! */
+        CHECK(p.submit.finishRetireCompleted(batch) == kIOReturnSuccess);
+        CHECK(!p.submit.hasAnyRetiring());
+        CHECK(!p.submit.fencePending(f1));
+        CHECK(p.submit.outstanding() == 1); /* only f2 remains */
+        NativeAdrenoSubmit::RetireBatch batch2{};
+        CHECK(p.submit.beginRetireCompleted(&batch2) == kIOReturnSuccess);
+        CHECK(batch2.inline_retired == 1 && batch2.job_count == 0 && batch2.acquire_count == 0);
+        CHECK(!p.submit.fencePending(f2));
+        CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == f2);
+
+        /* Immediately after finishRetireCompleted clears retiring, submit() succeeds cleanly! */
+        uint32_t f3 = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f3, &ringclock, &mf_ok) == kIOReturnSuccess && f3 == 3);
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f3;
+        CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess);
+        CHECK(p.submit.outstanding() == 0);
+
+        /* Finding #5: Fill all 64 jobs_ slots with deferred dc civac jobs (hardware complete), then verify submit()
+         * synchronously drains them instead of returning false kIOReturnNoMemory! */
+        for (int k = 0; k < 64; ++k) {
+            uint32_t fk = 0;
+            CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &fk, &ringclock, &mf) == kIOReturnSuccess);
+            fencemem[0] = p.ring.writePointer(); fencemem[1] = fk;
+        }
+        CHECK(p.submit.outstanding() == 64); /* all 64 deferred */
+        uint32_t f_overflow = 0;
+        CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f_overflow, &ringclock, &mf_ro) == kIOReturnSuccess);
+        CHECK(p.submit.outstanding() == 1); /* drained all 64 deferred jobs and admitted f_overflow! */
+        fencemem[0] = p.ring.writePointer(); fencemem[1] = f_overflow;
+        CHECK(p.submit.retireCompleted(false) == kIOReturnSuccess);
+        CHECK(p.submit.outstanding() == 0);
+
+        CHECK(p.vm.unmap(imp_h) == kIOReturnSuccess);
+        CHECK(p.vm.unmap(extra_h) == kIOReturnSuccess);
+        CHECK(p.vm.unmap(unpinned_h) == kIOReturnSuccess);
+        p.submit.setDeferSubmitAcquire(false);
+        std::puts("PASS R5 Fix B: Two-phase unlocked acquire (per-ring ordering, DMA exclusion, abort cleanup, jobs_-full drain)");
     }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }

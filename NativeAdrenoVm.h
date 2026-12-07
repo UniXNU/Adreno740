@@ -67,7 +67,7 @@ extern "C" volatile uint32_t native_adreno_sync_audit[6];
 extern "C" volatile uint32_t native_adreno_maint_all;
 /* OPT-A1: gpu-maint-scoped=0/1 (read at first use; ~0 until then; default 1 after #678/#681 KEEP; overridden by gpu-maint-scoped=0 or gpu-maint-all=1). */
 extern "C" volatile uint32_t native_adreno_maint_scoped;
-/* M4.8 P0-B1: gpu-impw-seed-skip=0/1/2 (~0 until first use; default 1: skip WorkSubmit dc cvac on READ-only
+/* M4.8 P0-B1: gpu-impw-seed-skip=0/1/2 (~0 until first use; default 2: skip WorkSubmit dc cvac on RO+RW
  * impw entries with matching cpu_tag and covered page range; 2: also skip WRITE WorkSubmit clean; 0: off).
  * WorkComplete acquireImportedScoped (dc civac) is never skipped in any mode. */
 extern "C" volatile uint32_t native_adreno_impw_seed_skip;
@@ -120,6 +120,7 @@ class NativeAdrenoVm final {
         uint64_t last_cleaned_cpu_tag=0; /* M4.8 P0-B1: last cpu_tag cleaned by publishForDevice */
         uint32_t cleaned_lo_page=0,cleaned_hi_page=0; /* half-open 4 KiB page range [lo, hi) cleaned for tag */
         uint32_t gpu_write_jobs=0; /* M4.8 R1-2: submitted GPU-write jobs not yet retired via acquireImported* */
+        uint32_t maint_pins=0;     /* Active unlocked acquireDeviceWrites() passes pinning this mapping against unmap */
     };
     /* What the passes owe a mapping in the current mode: cleaning before a submission, invalidating after a completion, a look at
      * its pages' write-combined attribute; and how the counters took it (coherent at a submission, and at a completion). */
@@ -133,6 +134,7 @@ class NativeAdrenoVm final {
     size_t care_count_=0;
     size_t kind_count_[NativeAdrenoKindCount]{},kind_work_[NativeAdrenoKindCount]{};   /* mapped objects by kind, and those with WorkSubmit */
     size_t submit_skips_=0,complete_skips_=0;   /* the mappings a submission and a completion leave alone as coherent */
+    uint32_t vm_maint_pins_=0;                  /* total active maint_pins across mappings_ (O(1) submit conflict fastpath) */
     size_t reassert_count_=0;   /* M4.8 R1-3: live mappings with WorkReassert in care_ */
     uint32_t mode_=UINT32_MAX;
     uint32_t mode() const;
@@ -241,6 +243,25 @@ public:
      * whenever !complete, gpu-maint-scoped=0, or gpu-maint-all=1; owned BOs are never skipped). */
     IOReturn publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws);
     IOReturn acquireImportedScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws);
+    /* Two-phase completion cache maintenance: collect & pin mappings under g.lock, run dc civac unlocked,
+     * then unpin & finish accounting back under g.lock (never holds g.lock across multi-MiB dc civac). */
+    struct AcquireItem {
+        NativeAdrenoVm *vm=nullptr;
+        uint64_t vm_handle=0;
+        NativeAdrenoMemory *memory=nullptr;
+        size_t offset=0;
+        size_t bytes=0;
+        uint32_t gpu_write_dec=0;
+        IOReturn status=kIOReturnSuccess;
+    };
+    enum class AcquireCollect : uint8_t { DoneInline, Collected, Overflow, Error };
+    bool needsAcquireWork(const NativeAdrenoSubmitManifest &manifest);
+    AcquireCollect collectAcquireScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws,
+        AcquireItem *out,size_t capacity,size_t *count);
+    AcquireCollect collectAcquireFallback(uint64_t vm_next,AcquireItem *out,size_t capacity,size_t *count);
+    IOReturn finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write_dec,IOReturn item_status);
+    void unpinAcquireItem(uint64_t vm_handle);
+    bool hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count,bool cross_vm_retiring=false) const;
     /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
                          int32_t owner_pid,bool is_ws);
