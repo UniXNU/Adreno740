@@ -112,14 +112,56 @@ ArmSmmu4KStatus NativeAdrenoVm::notOurFault(ArmSmmu4KStatus status,uint32_t word
     native_adreno_global_fault[0]=native_adreno_global_fault[0]+1;native_adreno_global_fault[1]=word;
     return ArmSmmu4KSuccess;
 }
+/* Transient SMMU observe diagnostics for concurrent CP_SMMU_TABLE_UPDATE read races:
+ * [0]=recoveries [1]=total_attempts [2]=max_attempts [3]=last_scr0 [4]=last_tcr
+ * [5]=last_tcr2 [6]=last_sctlr [7]=last_cbar [8]=last_cba2r [9]=last_mair0
+ * [10]=last_streams_verified [11]=last_phase_flags */
+extern "C" {volatile uint32_t native_adreno_smmu_observe_diag[12];}
+static ArmSmmu4KStatus observeStreamsChecked(const ArmSmmu4KIo *io,const ArmSmmu4KStreamState *s,
+    const ArmSmmu4KContextConfig *c,ArmSmmu4KStreamResult *routes,bool all_streams)
+{
+    auto run=[&]() -> ArmSmmu4KStatus {
+        return all_streams?ArmSmmu4KObserveStreams(io,s,c,routes):ArmSmmu4KObserveOwnedStreams(io,s,c,routes);
+    };
+    ArmSmmu4KStatus status=run();
+    if(status!=ArmSmmu4KStateMismatch || !c || !c->ttbr0_switched)return status;
+    /* With in-ring per-process TTBR0 switching (CP_SMMU_TABLE_UPDATE), the GPU CP can briefly
+     * update CB0 TCR/SCTLR while another CPU thread runs observe*(). Re-observe across a bounded
+     * ~200 us window before concluding SMMU state is genuinely corrupted and poisoning the VM. */
+    const ArmSmmu4KStreamResult first=*routes;
+    unsigned attempts=0;
+    for(attempts=1;attempts<=64;++attempts) {
+        IODelay(3);
+        status=run();
+        if(status!=ArmSmmu4KStateMismatch)break;
+    }
+    native_adreno_smmu_observe_diag[3]=first.scr0;
+    native_adreno_smmu_observe_diag[4]=first.context.readback.tcr;
+    native_adreno_smmu_observe_diag[5]=first.context.readback.tcr2;
+    native_adreno_smmu_observe_diag[6]=first.context.readback.sctlr;
+    native_adreno_smmu_observe_diag[7]=first.context.readback.cbar;
+    native_adreno_smmu_observe_diag[8]=first.context.readback.cba2r;
+    native_adreno_smmu_observe_diag[9]=first.context.readback.mair0;
+    native_adreno_smmu_observe_diag[10]=first.streams_verified;
+    native_adreno_smmu_observe_diag[11]=(first.context.phase&0xffu)|(all_streams?0x100u:0u)|
+        (status==ArmSmmu4KSuccess?0x1000u:0u);
+    if(status==ArmSmmu4KSuccess) {
+        __atomic_add_fetch(&native_adreno_smmu_observe_diag[0],1u,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&native_adreno_smmu_observe_diag[1],attempts,__ATOMIC_RELAXED);
+        uint32_t prev_max=__atomic_load_n(&native_adreno_smmu_observe_diag[2],__ATOMIC_RELAXED);
+        while(attempts>prev_max && !__atomic_compare_exchange_n(&native_adreno_smmu_observe_diag[2],
+            &prev_max,attempts,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    }
+    return status;
+}
 ArmSmmu4KStatus NativeAdrenoVm::observe() const
 {
     ArmSmmu4KStreamResult routes;
-    ArmSmmu4KStatus status=notOurFault(ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes),routes.global_fault);if(status)return status;
+    ArmSmmu4KStatus status=notOurFault(observeStreamsChecked(&io_,streams_,context_,&routes,true),routes.global_fault);if(status)return status;
     ArmSmmu4KLiveRegion lower=region(0),upper=region(1);ArmSmmu4KLiveResult audit;
     status=ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
     if(status)return status;
-    return notOurFault(ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes),routes.global_fault);
+    return notOurFault(observeStreamsChecked(&io_,streams_,context_,&routes,true),routes.global_fault);
 }
 /* Global policy, the context image and the owned routes only. The scan of every other slot for a conflicting route read each
  * SMR/S2CR of the SMMU twice per map and unmap (int-152: 0.75 ms a pass, 1.3 s of the 3.2 s of 807 maps); observe(), which
@@ -127,7 +169,7 @@ ArmSmmu4KStatus NativeAdrenoVm::observe() const
 ArmSmmu4KStatus NativeAdrenoVm::observeStreamsOnly() const
 {
     ArmSmmu4KStreamResult routes;
-    return ArmSmmu4KObserveOwnedStreams(&io_,streams_,context_,&routes);
+    return observeStreamsChecked(&io_,streams_,context_,&routes,false);
 }
 /* Every 64th table operation scans the SMMU's routes for a conflict with the owned ones; the ones between read no SMMU register
  * before the table transaction (int-159: a map read the owned routes before and after its transaction, 0.4 ms of its 1.7 ms). The
@@ -138,7 +180,7 @@ ArmSmmu4KStatus NativeAdrenoVm::observeCheap()
     if(++since_audit_>=64) {
         since_audit_=0;
         ArmSmmu4KStreamResult routes;
-        return notOurFault(ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes),routes.global_fault);
+        return notOurFault(observeStreamsChecked(&io_,streams_,context_,&routes,true),routes.global_fault);
     }
     return ArmSmmu4KSuccess;
 }
