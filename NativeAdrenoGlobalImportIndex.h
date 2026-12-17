@@ -7,6 +7,7 @@
 #include <IOKit/IOLib.h>
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoScanoutSync.h"
 
 /* Device-global 16-byte open-addressed 4 KiB physical-page tracker for live imported BOs across
  * all client VMs (M4.9 #767 Fix #4).
@@ -28,6 +29,7 @@ class NativeAdrenoGlobalImportIndex final {
     size_t live_imports_ = 0;
     size_t partial_alias_pages_ = 0;
     bool degraded_ = false;
+    mutable native_adreno_scanout::ProofCache proof_cache_{};
 
     static constexpr uint64_t kPfnMask = (UINT64_C(1) << 36) - 1;
     static constexpr unsigned kCountShift = 56;
@@ -144,6 +146,7 @@ public:
     ~NativeAdrenoGlobalImportIndex() { release(); }
 
     void release() {
+        proof_cache_.invalidate();
         if (cells_) IODeleteData(cells_, Cell, size_);
         cells_ = nullptr;
         size_ = 0;
@@ -157,9 +160,30 @@ public:
     size_t partialAliasPages() const { return partial_alias_pages_; }
     bool degraded() const { return degraded_; }
     size_t liveImports() const { return live_imports_; }
+    bool scanoutProofCached(uint64_t mapping_serial) const { return proof_cache_.contains(mapping_serial); }
+    NativeAdrenoScanoutPageProof auditScanoutPages(const NativeAdrenoScanoutSurface &s, const uint64_t *ptes) const {
+        if (degraded_ || !ptes || (live_imports_ && (!cells_ || !size_))) return NativeAdrenoScanoutNoProof;
+        if (proof_cache_.contains(s.mapping)) return NativeAdrenoScanoutCached;
+        const uint64_t expected = signatureHash({s.first, s.middle, s.last, uint64_t(s.pages) * 4096u});
+        const size_t mask = size_ ? size_ - 1 : 0;
+        const auto proof = native_adreno_scanout::checkSurfacePages(s, ptes, [&](uint64_t pfn) -> NativeAdrenoScanoutPageProof {
+            if (!live_imports_) return NativeAdrenoScanoutDisjoint;
+            for (size_t i = home(pfn), n = 0; n < size_; i = (i + 1) & mask, ++n) {
+                const auto &cell = cells_[i];
+                if (!cell.pfn_and_count) return NativeAdrenoScanoutDisjoint;
+                if (pfnOf(cell.pfn_and_count) != pfn) continue;
+                if (!cell.sig_hash) return NativeAdrenoScanoutMixed;
+                return cell.sig_hash == expected ? NativeAdrenoScanoutDisjoint : NativeAdrenoScanoutDifferentExtent;
+            }
+            return NativeAdrenoScanoutNoProof;
+        });
+        if (proof == NativeAdrenoScanoutDisjoint) proof_cache_.remember(s.mapping);
+        return proof;
+    }
 
     void trackMap(const NativeAdrenoMemory *memory) {
         if (!memory || !memory->imported()) return;
+        proof_cache_.invalidate();
         ++live_imports_;
         if (degraded_) return;
         NativeAdrenoWriteTarget target{};
@@ -198,6 +222,7 @@ public:
 
     void trackUnmap(const NativeAdrenoMemory *memory) {
         if (!memory || !memory->imported()) return;
+        proof_cache_.invalidate();
         if (!degraded_) {
             const NativeAdrenoPhysicalSpan *spans = memory->spans();
             const size_t sc = memory->spanCount();

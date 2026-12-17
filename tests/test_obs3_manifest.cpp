@@ -37,7 +37,7 @@ static uint64_t gPhysMaintCalls = 0;
 static std::vector<MaintEvent> gPhysLog;
 static std::vector<MaintEvent> gOwnedLog;
 
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 { CHECK(out); *out = {}; return kIOReturnSuccess; }
 
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping, size_t bytes, NativeAdrenoCacheOperation op)
@@ -1227,6 +1227,7 @@ int main()
             NativeAdrenoAbiParams qp{};
             NativeAdrenoUserClient::setStatusPageEnabled(false);
             CHECK(p12.client.query(&qp) == kIOReturnSuccess && !(qp.flags & NativeAdrenoParamsStatusPage));
+            CHECK((qp.flags & NativeAdrenoParamsSubmitManifestFlex) != 0);
             NativeAdrenoUserClient::setStatusPageEnabled(true);
             CHECK(p12.client.query(&qp) == kIOReturnSuccess && (qp.flags & NativeAdrenoParamsStatusPage));
             NativeAdrenoUserClient::setStatusPageEnabled(false);
@@ -1242,6 +1243,144 @@ int main()
         CHECK(p12.client.close() == kIOReturnSuccess);
     }
 
-    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d + OPT-E1 surface fence 11a..11d + M4.8 P0-B1 12.1..12.9 + 3D-4 SurfaceGenTable 13 + Wave2 R1-1/R1-2 14)\n");
+    /* ===== Test 16: Method 21 NativeAdrenoMethodSubmitManifestFlex (120-BO WS composite + 168 max + rejections) ===== */
+    {
+        resetObs3Stats();
+        native_adreno_maint_all = 0;
+        native_adreno_maint_scoped = 1;
+        native_adreno_impw_seed_skip = 1;
+
+        Path p16{};
+        initPathSized(p16, 0 /* WS */, 0x1000000 /* 16 MiB */, 4096);
+        NativeAdrenoAbiBoAlloc ib_a{4096, 12, 0};
+        NativeAdrenoAbiBoAllocReply ib16{};
+        CHECK(p16.client.allocBo(&ib_a, &ib16) == kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ib_m{ib16.handle, 0x800000, 3, 0, 2, 0};
+        NativeAdrenoAbiBoMapReply ib_mr{};
+        CHECK(p16.client.mapBo(&ib_m, &ib_mr) == kIOReturnSuccess);
+
+        std::vector<uint64_t> bos(120, 0);
+        for (uint32_t i = 0; i < 120; ++i) {
+            bos[i] = importWritable(p16, 0x50000000ULL + (uint64_t)i * 0x10000ULL,
+                                    16384ULL /* 4 pages */,
+                                    0x900000ULL + (uint64_t)i * 0x10000ULL);
+        }
+
+        auto packFlex = [](const NativeAdrenoAbiSubmitManifestFlexHdr &hdr,
+                           const NativeAdrenoAbiSubmitBuffer *ibs,
+                           const NativeAdrenoAbiSubmitAccess *accs) {
+            std::vector<uint8_t> buf(sizeof(hdr) +
+                (size_t(hdr.buffer_count) + size_t(hdr.access_count)) * 24, 0);
+            std::memcpy(buf.data(), &hdr, sizeof(hdr));
+            if (hdr.buffer_count)
+                std::memcpy(buf.data() + sizeof(hdr), ibs, size_t(hdr.buffer_count) * 24);
+            if (hdr.access_count)
+                std::memcpy(buf.data() + sizeof(hdr) + size_t(hdr.buffer_count) * 24,
+                            accs, size_t(hdr.access_count) * 24);
+            return buf;
+        };
+
+        const uint64_t ctag = (1ULL << 63) | 777ULL;
+        NativeAdrenoAbiSubmitBuffer ibBuf{ib16.handle, 0x800000, 64};
+        std::vector<NativeAdrenoAbiSubmitAccess> acc120(120);
+        for (uint32_t i = 0; i < 119; ++i) {
+            acc120[i] = {bos[i], 0, makePagesFlags(4, NativeAdrenoAccessFlagRead), ctag};
+        }
+        acc120[119] = {bos[119], 0, makePagesFlags(4, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite), ctag};
+
+        NativeAdrenoAbiSubmitManifestFlexHdr hdr{};
+        hdr.buffer_count = 1;
+        hdr.access_count = 120;
+        hdr.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
+        hdr.manifest_seq = 1;
+        auto wire1 = packFlex(hdr, &ibBuf, acc120.data());
+        CHECK(wire1.size() == 48 + 121 * 24);
+
+        NativeAdrenoAbiSubmitReply rep{};
+        gPhysLog.clear();
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wire1.data(), wire1.size(), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(rep.fence == 1);
+        CHECK(native_adreno_obs3_stats[1][1] == 1 && native_adreno_obs3_stats[1][2] == 1); /* with_manifest & complete! */
+        CHECK(native_adreno_obs3_stats[1][19] == 120); /* max_accesses_seen == 120 (> 40!) */
+        CHECK(native_adreno_obs3_stats[1][24] == 0);   /* frame 1 cold clean */
+        fencemem[1] = rep.fence;
+        CHECK(p16.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* Frame 2: same 119 RO cpu_tags -> ALL 119 RO surfaces MUST skip dc cvac (only 1 RW scanout surface cleaned)! */
+        hdr.manifest_seq = 2;
+        auto wire2 = packFlex(hdr, &ibBuf, acc120.data());
+        gPhysLog.clear();
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wire2.data(), wire2.size(), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(rep.fence == 2);
+        CHECK(native_adreno_obs3_stats[1][2] == 2);
+        CHECK(native_adreno_obs3_stats[1][24] == 119);        /* 119 seed skips! */
+        CHECK(native_adreno_obs3_stats[1][25] == 119 * 16);   /* 119 * 16 KiB skipped! */
+        uint64_t f2_bytes = 0;
+        for (const auto &ev : gPhysLog) f2_bytes += ev.bytes;
+        CHECK(f2_bytes == 16384ULL); /* ONLY bos[119] (16 KiB RW) cleaned on submit! */
+        fencemem[1] = rep.fence;
+        CHECK(p16.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* Boundary capacities: 8 IBs + 160 accesses == 168 (4080 B) and 32 IBs + 136 accesses == 168 (4080 B). */
+        std::vector<NativeAdrenoAbiSubmitBuffer> ibs32(32, ibBuf);
+        std::vector<NativeAdrenoAbiSubmitAccess> acc160(160, acc120[0]);
+        hdr.buffer_count = 8; hdr.access_count = 160; hdr.manifest_seq = 3;
+        auto wireMaxAcc = packFlex(hdr, ibs32.data(), acc160.data());
+        CHECK(wireMaxAcc.size() == NativeAdrenoAbiMaxManifestFlexWireBytes);
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wireMaxAcc.data(), wireMaxAcc.size(), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p16.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        hdr.buffer_count = 32; hdr.access_count = 136; hdr.manifest_seq = 4;
+        auto wireMaxIb = packFlex(hdr, ibs32.data(), acc160.data());
+        CHECK(wireMaxIb.size() == NativeAdrenoAbiMaxManifestFlexWireBytes);
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wireMaxIb.data(), wireMaxIb.size(), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        fencemem[1] = rep.fence; CHECK(p16.execbuf.retireCompleted() == kIOReturnSuccess);
+
+        /* Strict wire rejections: 0 IBs, >32 IBs, >160 accesses, >168 sum, non-zero reserved, bad flags, mismatched size. */
+        NativeAdrenoAbiSubmitReply badRep{0xdeadbeefULL};
+        hdr.buffer_count = 0; hdr.access_count = 1;
+        auto w0 = packFlex(hdr, ibs32.data(), acc160.data());
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, w0.data(), w0.size(), &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+        CHECK(badRep.fence == 0xdeadbeefULL);
+
+        hdr.buffer_count = 33; hdr.access_count = 0;
+        std::vector<uint8_t> w33(48 + 33 * 24, 0);
+        std::memcpy(w33.data(), &hdr, sizeof(hdr));
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, w33.data(), w33.size(), &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+
+        hdr.buffer_count = 1; hdr.access_count = 161;
+        std::vector<uint8_t> w161(48 + 162 * 24, 0);
+        std::memcpy(w161.data(), &hdr, sizeof(hdr));
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, w161.data(), w161.size(), &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+
+        hdr.buffer_count = 9; hdr.access_count = 160; /* sum 169 > 168 */
+        std::vector<uint8_t> w169(48 + 169 * 24, 0);
+        std::memcpy(w169.data(), &hdr, sizeof(hdr));
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, w169.data(), NativeAdrenoAbiMaxManifestFlexWireBytes, &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+
+        hdr.buffer_count = 1; hdr.access_count = 1; hdr.reserved = 1;
+        auto wRes = packFlex(hdr, &ibBuf, acc160.data());
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wRes.data(), wRes.size(), &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+
+        hdr.reserved = 0; hdr.manifest_flags = (1u << 31);
+        auto wFlg = packFlex(hdr, &ibBuf, acc160.data());
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wFlg.data(), wFlg.size(), &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+
+        hdr.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
+        auto wOk = packFlex(hdr, &ibBuf, acc160.data());
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wOk.data(), wOk.size() - 1, &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+        wOk.resize(wOk.size() + 24, 0);
+        CHECK(p16.client.dispatch(NativeAdrenoMethodSubmitManifestFlex, wOk.data(), wOk.size(), &badRep, sizeof(badRep), &ringclock) == kIOReturnBadArgument);
+
+        for (uint64_t h : bos) {
+            NativeAdrenoAbiBoFree fr{h};
+            CHECK(p16.client.freeBo(&fr) == kIOReturnSuccess);
+        }
+        NativeAdrenoAbiBoFree frIb{ib16.handle};
+        CHECK(p16.client.freeBo(&frIb) == kIOReturnSuccess);
+        CHECK(p16.client.close() == kIOReturnSuccess);
+    }
+
+    std::printf("PASS: test_obs3_manifest (OBS-3 ABI/audit + OPT-A1 scoped + zero-cap alias tracker 10a..10d + OPT-E1 surface fence 11a..11d + M4.8 P0-B1 12.1..12.9 + 3D-4 SurfaceGenTable 13 + Wave2 R1-1/R1-2 14 + Method 21 SubmitManifestFlex 16)\n");
     return 0;
 }

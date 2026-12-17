@@ -12,6 +12,7 @@ extern "C" {
 extern volatile uint32_t native_adreno_stall_hang;
 extern volatile uint32_t native_adreno_stall_capture_status;
 extern volatile uint32_t native_adreno_stall[24];
+extern volatile uint32_t native_adreno_stall_find[14];
 extern volatile uint32_t native_adreno_stall_fault[32];
 extern volatile uint32_t native_adreno_switch_timeouts;
 }
@@ -31,7 +32,7 @@ extern "C" boolean_t PE_parse_boot_argn(const char *name,void *out,int len)
     }
     return 0;
 }
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
@@ -723,7 +724,7 @@ int main()
             CHECK((cp.regs[0x08a0]&1)!=0); // immediate switch back with min-slice=0
             test_boot_min_slice_set=false;
         }
-        /* 3. Idle-stuck ring 1 -> ring 0 Subcase A: bare 5-dword CP_CONTEXT_SWITCH_YIELD appended at 10 ms. */
+        /* 3. Idle-stuck ring 1 -> ring 0 Subcase A: re-bracketed 32-word yield + rearm at 300 us. */
         {
             Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
             makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
@@ -739,13 +740,15 @@ int main()
             p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf,&ringclock)==0);
             CHECK(cp.regs[0x08a0]==0x341);
             const uint32_t nudges0=native_adreno_preempt_nudges;
-            clock_us+=5000;CHECK(p.submit.retireCompleted()==0);
+            clock_us+=200;CHECK(p.submit.retireCompleted()==0);
             CHECK(native_adreno_preempt_nudges==nudges0 && low.writePointer()==before_wptr);
-            clock_us+=6000;CHECK(p.submit.retireCompleted()==0);
-            const uint32_t expected_wptr=(before_wptr+5u)&8191u;
-            CHECK(native_adreno_preempt_nudges==nudges0+1 && low.writePointer()==expected_wptr && cp.regs[0x0807]==expected_wptr);
-            CHECK(lowmem[(before_wptr+0)&8191]==0x706b0004u && lowmem[(before_wptr+1)&8191]==0u &&
-                  lowmem[(before_wptr+2)&8191]==0u && lowmem[(before_wptr+3)&8191]==1u && lowmem[(before_wptr+4)&8191]==0u);
+            clock_us+=200;CHECK(p.submit.retireCompleted()==0);
+            const uint32_t expected_wptr=(before_wptr+32u)&8191u;
+            CHECK(native_adreno_preempt_nudges==nudges0+1 && low.writePointer()==expected_wptr && cp.regs[0x0807]==expected_wptr &&
+                  cp.regs[0x08a0]==0x341u);
+            /* Re-bracketed 32-word yield: THREAD_CONTROL(BR|SYNC), PSEUDO_REG, SET_AMBLE, THREAD_CONTROL(BOTH), MARKER(1/0x101/0x100), YIELD. */
+            CHECK(lowmem[(before_wptr+27)&8191]==0x706b0004u && lowmem[(before_wptr+28)&8191]==0u &&
+                  lowmem[(before_wptr+29)&8191]==0u && lowmem[(before_wptr+30)&8191]==1u && lowmem[(before_wptr+31)&8191]==0u);
             cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.submit.deadReason()==0 && p.ring.current());
         }
         /* 4. Idle-stuck ring 1 -> ring 0 Subcase B: ring-1 job queued mid-switch -> deferred WPTR flushed without extra yield. */
@@ -765,12 +768,12 @@ int main()
             const uint32_t queued_wptr=low.writePointer();
             CHECK(queued_wptr!=hw_wptr && low.restorePending() && cp.regs[0x0807]==hw_wptr);
             const uint32_t nudges0=native_adreno_preempt_nudges;
-            clock_us+=11000;CHECK(p.submit.retireCompleted()==0);
+            clock_us+=400;CHECK(p.submit.retireCompleted()==0);
             CHECK(native_adreno_preempt_nudges==nudges0+1 && low.writePointer()==queued_wptr &&
                   cp.regs[0x0807]==queued_wptr && !low.restorePending());
             cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.submit.deadReason()==0 && p.ring.current());
         }
-        /* 5. Busy GPU is never nudged; hangCheck nudges without false hang; wedged CP caps at 2 nudges and times out at 1 s. */
+        /* 5. Busy GPU is never nudged; hangCheck nudges without false hang; wedged CP escalates L1->L0 across 4 nudges and times out at 1 s. */
         {
             Path p;NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
             makePair(p,low,lowmem,sizeof(lowmem),lowfence,sizeof(lowfence),rec,info);
@@ -787,21 +790,25 @@ int main()
             const uint32_t nudges0=native_adreno_preempt_nudges;
             /* Busy GPU (GPU_BUSY_IGN_AHB) or RPTR != WPTR must never be nudged. */
             cp.regs[0x0210]=0x800001;cp.regs[0x0806]=base_wptr;cp.regs[0x0807]=base_wptr;
-            clock_us+=20000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0);
+            clock_us+=1000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0);
             cp.regs[0x0210]=1;cp.regs[0x0806]=base_wptr-1;cp.regs[0x0807]=base_wptr;
             CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0);
             /* Prime hangCheck once before idle-stuck nudge, then verify hangCheck nudges cleanly without false hang. */
             bool hung=true;
             CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
             cp.regs[0x0806]=base_wptr;cp.regs[0x0807]=base_wptr;
-            CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung && native_adreno_preempt_nudges==nudges0+1);
-            /* Simulate CP still stuck after 1st nudge -> 2nd nudge at 50 ms, then capped at 2 until 1 s deadReason()==2. */
+            CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung && native_adreno_preempt_nudges==nudges0+1 && cp.regs[0x08a0]==0x341u);
+            /* Simulate CP still stuck after 1st nudge -> 2nd (2 ms, 0x101), 3rd (4 ms, 0x001), 4th (6 ms, 0x341), capped at 4 until 1 s. */
             cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
-            clock_us=100+49000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+1);
-            clock_us=100+51000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2);
+            clock_us=100+1900;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+1);
+            clock_us=100+2100;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && cp.regs[0x08a0]==0x101u);
             cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
-            clock_us=100+500000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==0);
-            clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+2 && p.submit.deadReason()==2);
+            clock_us=100+4100;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+3 && cp.regs[0x08a0]==0x001u);
+            cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
+            clock_us=100+6100;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+4 && cp.regs[0x08a0]==0x341u);
+            cp.regs[0x0806]=low.writePointer();cp.regs[0x0807]=low.writePointer();
+            clock_us=100+500000;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+4 && p.submit.deadReason()==0);
+            clock_us=100+1000001;CHECK(p.submit.retireCompleted()==0 && native_adreno_preempt_nudges==nudges0+4 && p.submit.deadReason()==2);
         }
         std::puts("PASS P0-4 gpu-preempt-aging-us tunable, restore_wptr_/keepalive barrier, and idle-stuck yield recovery");
         /* M4.8 Component C: lock-free display fence-watch hooks (per-surface ring wake, global wake,
@@ -855,6 +862,23 @@ int main()
             NativeAdrenoRecovery recOut={};
             CHECK(p.submit.recover(restartHook,nullptr,&ringclock,&recOut,0)==0);
             CHECK(spy.calls==4);
+            /* Lock-free GPU-IRQ watch check: wakes armed surface watch directly from HW ring fence without retireCompleted(). */
+            uint32_t hf4=0,lf4=0;
+            p.submit.nextPriority(3);CHECK(p.submit.submit(&p.vm,&buffer,1,9,&lf4,&ringclock)==0);
+            p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&hf4,&ringclock)==0);
+            native_adreno_arm_display_watch(hf4,0,hf4,true);
+            p.submit.checkDisplayWatchLockFree();
+            CHECK(spy.calls==4);
+            fencemem[0]=p.ring.writePointer();fencemem[1]=hf4;
+            uint32_t lfDone[2]={0,0},lfEpoch=0;
+            CHECK(p.submit.hwRingDoneLockFree(lfDone,&lfEpoch) && lfDone[0]==hf4 && lfEpoch==p.submit.recoveryEpoch());
+            p.submit.checkDisplayWatchLockFree();
+            CHECK(spy.calls==5);
+            /* One-shot: second lock-free check does not double-fire. */
+            p.submit.checkDisplayWatchLockFree();
+            CHECK(spy.calls==5);
+            lowfence[0]=low.writePointer();lowfence[1]=lf4;
+            CHECK(p.submit.retireCompleted()==0 && spy.calls==5);
         
         /* M4.9 R2-1: softwareFenceStatus() MUST clamp against ALL job.active entries (NEVER raw HW fence)
          * and expose per-ring retired fences for dual-ring inversion. */
@@ -893,7 +917,7 @@ int main()
         native_adreno_register_display_wake(nullptr,nullptr);
         /* Unregistered callback never fires. */
         native_adreno_arm_display_watch(1,0,1,true);
-        CHECK(spy.calls==4);
+        CHECK(spy.calls==5);
         native_adreno_disarm_display_watch();
         std::puts("PASS M4.8 Component C display fence-watch hooks");
         }
@@ -1064,6 +1088,207 @@ int main()
         CHECK(p.vm.unmap(unpinned_h) == kIOReturnSuccess);
         p.submit.setDeferSubmitAcquire(false);
         std::puts("PASS R5 Fix B: Two-phase unlocked acquire (per-ring ordering, DMA exclusion, abort cleanup, jobs_-full drain)");
+    }
+    /* Inline Method 5 scoped import submissions: mode=1 (read), mode=2 (DPU scanout write), mode=3 (read+write),
+     * conservative duplicate merge, OPT-E1 surfaceFenceProgress, and coalesced retireCompleted(). */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoMemory s0,s1,s2,s3;
+        void *task=reinterpret_cast<void *>(0x77);
+        CHECK(s0.importTask(task,0x10000000,4096,40,4096)==kIOReturnSuccess);
+        CHECK(s1.importTask(task,0x20000000,4096,40,4096)==kIOReturnSuccess);
+        CHECK(s2.importTask(task,0x30000000,4096,40,4096)==kIOReturnSuccess);
+        CHECK(s3.importTask(task,0x40000000,4096,40,4096)==kIOReturnSuccess);
+        uint64_t h0=0,h1=0,h2=0,h3=0;
+        CHECK(p.vm.map(&s0,0,0x804000,3,0,2,&h0)==kIOReturnSuccess &&
+            p.vm.map(&s1,0,0x806000,3,0,2,&h1)==kIOReturnSuccess &&
+            p.vm.map(&s2,0,0x808000,3,0,2,&h2)==kIOReturnSuccess &&
+            p.vm.map(&s3,0,0x80a000,3,0,2,&h3)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer ib{p.handle,0x800000,4096};
+        NativeAdrenoSubmitImport bad0{h0,0},bad4{h0,4};
+        uint32_t f1=0,f2=0,f3=0,f4=0,f5=0;
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f1,&ringclock,true,&bad0,1)==kIOReturnBadArgument);
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f1,&ringclock,true,&bad4,1)==kIOReturnBadArgument);
+        const NativeAdrenoSubmitImport imp1[3]={{h0,1},{h1,3},{h2,2}},imp2[2]={{h1,3},{h2,2}};
+        const unsigned phys0=fixture.physical_calls;
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f1,&ringclock,true,imp1,3)==kIOReturnSuccess);
+        CHECK(fixture.physical_calls==phys0+2);   /* s0+s1 published; s2 (mode 2) and s3 skipped */
+        CHECK(s2.deviceReferences()==2 && p.vm.unmap(h2)==kIOReturnBusy);
+        /* OPT-E1 surfaceFenceProgress matches written s2/s1, skips read-only s0 and untouched s3! */
+        NativeAdrenoSurfaceFenceInfo sfi{};
+        const uint64_t pa0=s0.spans()[0].physical,pa2=s2.spans()[0].physical,pa3=s3.spans()[0].physical;
+        CHECK(p.submit.surfaceFenceProgress(pa2,pa2,pa2,&sfi) && sfi.surf_target[0]==f1 && !(sfi.flags&1u));
+        CHECK(p.submit.surfaceFenceProgress(pa0,pa0,pa0,&sfi) && sfi.surf_target[0]==0 && !(sfi.flags&1u));
+        CHECK(p.submit.surfaceFenceProgress(pa3,pa3,pa3,&sfi) && sfi.surf_target[0]==0 && !(sfi.flags&1u));
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f2,&ringclock,true,imp2,2)==kIOReturnSuccess);
+        CHECK(fixture.physical_calls==phys0+3 && s2.deviceReferences()==3);
+        fencemem[1]=f2;
+        const unsigned phys_before_retire=fixture.physical_calls;
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0);
+        CHECK(fixture.physical_calls==phys_before_retire+1 && s2.deviceReferences()==1);
+        const NativeAdrenoSubmitImport dup22[2]={{h2,2},{h2,2}};
+        const unsigned phys_dup22=fixture.physical_calls;
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f3,&ringclock,true,dup22,2)==kIOReturnSuccess);
+        CHECK(fixture.physical_calls==phys_dup22 && s2.deviceReferences()==2);
+        fencemem[1]=f3;
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess && fixture.physical_calls==phys_dup22 && s2.deviceReferences()==1);
+        const NativeAdrenoSubmitImport dup21[2]={{h2,2},{h2,1}};
+        const unsigned phys_dup21=fixture.physical_calls;
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f4,&ringclock,true,dup21,2)==kIOReturnSuccess);
+        CHECK(fixture.physical_calls==phys_dup21+1 && s2.deviceReferences()==2);
+        fencemem[1]=f4;
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess && fixture.physical_calls==phys_dup21+2 && s2.deviceReferences()==1);
+        native_adreno_maint_all=1;
+        const NativeAdrenoSubmitImport only2[1]={{h2,2}};
+        const unsigned phys_all=fixture.physical_calls;
+        CHECK(p.submit.submit(&p.vm,&ib,1,0,&f5,&ringclock,true,only2,1)==kIOReturnSuccess);
+        CHECK(fixture.physical_calls==phys_all+4);
+        fencemem[1]=f5;
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess && fixture.physical_calls==phys_all+8);
+        native_adreno_maint_all=0;
+        {
+            uint32_t wf1=0,wf2=0;
+            const NativeAdrenoSubmitImport wimp1[1]={{h0,3}},wimp2[1]={{h2,2}};
+            const unsigned phys_submit=fixture.physical_calls;
+            CHECK(p.submit.submit(&p.vm,&ib,1,0,&wf1,&ringclock,true,wimp1,1)==kIOReturnSuccess);
+            CHECK(p.submit.submit(&p.vm,&ib,1,0,&wf2,&ringclock,true,wimp2,1)==kIOReturnSuccess);
+            CHECK(fixture.physical_calls==phys_submit+1 && p.submit.outstanding()==2 &&
+                s0.deviceReferences()==2 && s2.deviceReferences()==2);
+            fencemem[1]=wf2;
+            const unsigned phys_before_retire2=fixture.physical_calls;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.submit.outstanding()==0 && s0.deviceReferences()==1 && s2.deviceReferences()==1);
+            CHECK(fixture.physical_calls==phys_before_retire2+1);
+        }
+        CHECK(p.vm.unmap(h0)==kIOReturnSuccess && p.vm.unmap(h1)==kIOReturnSuccess &&
+            p.vm.unmap(h2)==kIOReturnSuccess && p.vm.unmap(h3)==kIOReturnSuccess);
+        CHECK(s0.release()==kIOReturnSuccess && s1.release()==kIOReturnSuccess &&
+            s2.release()==kIOReturnSuccess && s3.release()==kIOReturnSuccess);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+        std::puts("PASS inline scoped import maintenance (modes 1/2/3), OPT-E1 surfaceFenceProgress, and coalesced retireCompleted");
+    }
+    /* Bounded snapshot() IB scan: a 2 MiB (512K-dword) unmapped multi-span IB1 with SMMU far=0x240 must
+     * scan <= 16384 dwords total, prioritize the CP neighborhood window around reached, and obey the
+     * 50 ms wall-clock deadline so a hang never freezes the driver lock for minutes. */
+    {
+        auto setupLarge=[&](Path &p,NativeAdrenoMemory &bigIb,uint64_t &bigHandle,size_t ibBytes) {
+            smmuReset();cp=CpPeer{};clock_us=1000000ull;
+            std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
+            CHECK(NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,0x800000,4u<<20,0,1024,&p.arena,&p.state,&p.visibility)==kIOReturnSuccess);
+            context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.lower_tables=&p.state.tables,
+                .id0=mmio[0x20/4],.id2=mmio[0x28/4],.asid=1,.coherent_walk=1,
+                .stall_on_fault=0,.continue_after_fault=1};
+            ArmSmmu4KContextConfig actual=context;
+            CHECK(ArmSmmu4KEncodeContext(&actual,&context_image)==ArmSmmu4KSuccess);
+            mmio[0x1008/4]=context_image.cbar;mmio[0x1808/4]=context_image.cba2r;
+            mmio[CB/4]=context_image.sctlr;mmio[(CB+0x10)/4]=context_image.tcr2;mmio[(CB+0x30)/4]=context_image.tcr;
+            std::memcpy(mmio+(CB+0x20)/4,&context_image.ttbr0,8);
+            std::memcpy(mmio+(CB+0x28)/4,&context_image.ttbr1,8);
+            mmio[(CB+0x38)/4]=context_image.mair0;
+            CHECK(ArmSmmu4KAttachStreams(&smmuio,&streams,routes,2,2,&context,&route_result)==ArmSmmu4KSuccess);
+            NativeAdrenoVmRegion lower={&p.tables,&p.arena,&p.state};
+            CHECK(p.vm.attach(&smmuio,&context,&streams,&lower,nullptr,32,1000)==kIOReturnSuccess);
+            CHECK(bigIb.allocateSystem(ibBytes,40,ibBytes,true)==kIOReturnSuccess);
+            CHECK(bigIb.mapping()==nullptr);
+            CHECK(p.vm.map(&bigIb,0,0x800000,3,0,2,&bigHandle)==kIOReturnSuccess);
+            CHECK(p.ring.attach(&ringio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(p.submit.attach(&p.vm,&p.ring)==kIOReturnSuccess);
+        };
+        /* Case 1: 512K-dword (2 MiB) IB1 stopped at dword 262,144 -> CP window hits IB2 + far=0x240, total <= 16384 dwords. */
+        {
+            Path p;NativeAdrenoMemory bigIb;uint64_t bigHandle=0;
+            constexpr uint32_t kTotalDwords=512u*1024u;
+            constexpr uint32_t kReached=262144u;
+            setupLarge(p,bigIb,bigHandle,(size_t)kTotalDwords*4u);
+            static uint64_t ib2_pa_0=0,ib2_pa_1=0,far_pa=0;
+            static uint32_t dram_calls=0;
+            dram_calls=0;
+            auto spanPhys=[&](uint32_t dword_idx) -> uint64_t {
+                const size_t off=(size_t)dword_idx*4u;
+                for(size_t j=0;j<bigIb.spanCount();++j) {
+                    const auto &sp=bigIb.spans()[j];
+                    if(off>=sp.offset && off-sp.offset<sp.bytes)return sp.physical+(off-sp.offset);
+                }
+                std::abort();
+            };
+            ib2_pa_0=spanPhys(kReached+10u);
+            ib2_pa_1=spanPhys(kReached+11u);
+            far_pa=spanPhys(kReached+40u);
+            native_adreno_dram_read32=[](uint64_t physical,uint32_t *value) -> int {
+                ++dram_calls;
+                if(physical==ib2_pa_0)*value=(7u<<28)|(0x3fu<<16)|3u;
+                else if(physical==ib2_pa_1)*value=0x00880000u;
+                else if(physical==far_pa)*value=0x240u;
+                else *value=0u;
+                return 0;
+            };
+            NativeAdrenoSubmitBuffer buffer{bigHandle,0x800000,kTotalDwords*4u};
+            uint32_t fence=0;
+            CHECK(p.submit.submit(&p.vm,&buffer,1,0,&fence,&ringclock)==kIOReturnSuccess);
+            uint32_t ib_rptr=0;
+            for(uint32_t ri=0;ri+4<=p.ring.writePointer();++ri) {
+                if((ringmem[ri]>>28)==7u && ((ringmem[ri]>>16)&0x7fu)==0x3fu && (ringmem[ri]&0x3fffu)==3u) {
+                    ib_rptr=ri+4u;break;
+                }
+            }
+            CHECK(ib_rptr!=0u);
+            cp.regs[0x0806]=ib_rptr;                           /* RingRptr: immediately after IB1 packet (CP inside IB1) */
+            cp.regs[0x092a]=kTotalDwords-kReached;             /* CP_IB1_REM_SIZE -> reached = 262,144 */
+            cp.regs[0x092b]=0x00880000u;                       /* CP_IB2_BASE_LO */
+            mmio[(CB+0x58)/4]=0x80000402u;                     /* SMMU fault active */
+            mmio[(CB+0x60)/4]=0x240u;                          /* far_low = 0x240, far_high = 0 */
+            bool hung=false;
+            for(unsigned i=0;i<4 && !hung;++i)CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess);
+            native_adreno_dram_read32=nullptr;
+            const uint32_t total_scanned=native_adreno_stall_find[12]+native_adreno_stall_fault[31];
+            CHECK(hung && total_scanned<=16384u && dram_calls<=16384u+64u);
+            CHECK(native_adreno_stall_find[0]>=1u && native_adreno_stall_find[4]==kReached+10u);
+            CHECK(native_adreno_stall_fault[0]>=1u && native_adreno_stall_fault[5]==kReached+40u);
+            fencemem[1]=fence;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.vm.unmap(bigHandle)==kIOReturnSuccess && bigIb.release()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+            std::puts("PASS bounded snapshot scan caps 512K-dword unmapped IB1 at <=16384 dwords and catches CP-window IB2+fault");
+        }
+        /* Case 2: Slow DRAM reads exceeding 50 ms wall-clock budget abort snapshot scan immediately. */
+        {
+            Path p;NativeAdrenoMemory bigIb;uint64_t bigHandle=0;
+            constexpr uint32_t kTotalDwords=256u*1024u;
+            setupLarge(p,bigIb,bigHandle,(size_t)kTotalDwords*4u);
+            static uint32_t slow_calls=0;
+            slow_calls=0;
+            native_adreno_dram_read32=[](uint64_t,uint32_t *value) -> int {
+                ++slow_calls;
+                clock_us+=60ull;   /* 1024 dwords = 61.44 ms > 50 ms budget */
+                *value=0u;
+                return 0;
+            };
+            NativeAdrenoSubmitBuffer buffer{bigHandle,0x800000,kTotalDwords*4u};
+            uint32_t fence=0;
+            CHECK(p.submit.submit(&p.vm,&buffer,1,0,&fence,&ringclock)==kIOReturnSuccess);
+            uint32_t ib_rptr=0;
+            for(uint32_t ri=0;ri+4<=p.ring.writePointer();++ri) {
+                if((ringmem[ri]>>28)==7u && ((ringmem[ri]>>16)&0x7fu)==0x3fu && (ringmem[ri]&0x3fffu)==3u) {
+                    ib_rptr=ri+4u;break;
+                }
+            }
+            CHECK(ib_rptr!=0u);
+            cp.regs[0x0806]=ib_rptr;
+            cp.regs[0x092a]=kTotalDwords/2u;
+            cp.regs[0x092b]=0x00880000u;
+            mmio[(CB+0x58)/4]=0x80000402u;
+            mmio[(CB+0x60)/4]=0x240u;
+            bool hung=false;
+            for(unsigned i=0;i<4 && !hung;++i)CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess);
+            native_adreno_dram_read32=nullptr;
+            const uint32_t total_scanned=native_adreno_stall_find[12]+native_adreno_stall_fault[31];
+            CHECK(hung && total_scanned<=2048u && slow_calls<=2048u+64u);
+            fencemem[1]=fence;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.vm.unmap(bigHandle)==kIOReturnSuccess && bigIb.release()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+            std::puts("PASS bounded snapshot scan enforces 50 ms wall-clock deadline on slow DRAM reads");
+        }
     }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }

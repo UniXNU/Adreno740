@@ -6,19 +6,47 @@
 #include <stdint.h>
 class IOBufferMemoryDescriptor;
 struct NativeAdrenoPoolGrant;
-/* System memory prepared outside the driver's lock (NativeAdrenoMemory::prepareSystem): a wired descriptor of the VM's pages, or a
- * grant of zero-filled pool pages (NativeAdrenoPool.h), never both. */
-/* made, wired: when the descriptor was made and when its pages were wired (mach units), for the allocation trace. */
-struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0;bool write_combined=false,cleaned=false;
-    uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;
-    bool held() const {return descriptor || grant;}};
 class IOMemoryDescriptor;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
+/* System or imported memory prepared/deferred outside the driver's lock (NativeAdrenoMemory::prepareSystem, releaseSystemInto):
+ * a wired system descriptor, a grant of zero-filled pool pages, or a detached imported descriptor waiting for complete()+release(). */
+/* made, wired: when the descriptor was made and when its pages were wired (mach units), for the allocation trace. */
+struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0,backing_bytes=0;bool write_combined=false,cleaned=false;
+    uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;IOMemoryDescriptor *imported=nullptr;
+    bool held() const {return descriptor || grant || imported;}};
+/* Imported task memory prepared outside the driver's lock (NativeAdrenoMemory::prepareImport): wired descriptor plus its coalesced
+ * physical spans and pmap cacheability query. Adopted by importTask() under g.lock or freed by discardImport() outside it. */
+struct NativeAdrenoPreparedImport {
+    IOMemoryDescriptor *descriptor=nullptr;
+    NativeAdrenoPhysicalSpan *spans=nullptr;
+    size_t bytes=0,span_count=0,span_capacity=0;
+    uint64_t address=0;
+    void *task=nullptr;
+    unsigned bits=0;
+    bool read_only=false,owner_uncached=false,attempted=false;
+    uint8_t persistent=0; /* 0 = none, 1 = kIOMemoryPersistent, 2 = plain range */
+    IOReturn status=kIOReturnSuccess;
+    uint32_t stage=0;
+    uint64_t fail_pa=0,fail_offset=0;
+    bool held() const {return descriptor!=nullptr;}
+};
 struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
     uint64_t kernel_page_bytes,kernel_map_page_bytes;
 };
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *);
+/* Pure decoder shared by the real EL1 probe and the host geometry checks. */
+inline bool NativeAdrenoCpuGeometryMatches(const NativeAdrenoCpuState &state,size_t compiled_page_bytes)
+{
+    const size_t p=compiled_page_bytes;
+    if(p!=4096 && p!=16384)return false;
+    return state.kernel_page_bytes==p && state.kernel_map_page_bytes==p &&
+        ((state.tcr>>14)&3)==(p==4096?0u:2u) && ((state.tcr>>30)&3)==(p==4096?2u:1u) &&
+        (state.sctlr&1) && (state.ttbr1&UINT64_C(0x0000fffffffff000)) &&
+        !(state.ttbr1&uint64_t(p-1)&~UINT64_C(1));
+}
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *);
+/* CPU backing granule (4096 or 16384), independent of the GPU's 4096-byte SMMU tables. */
+size_t NativeAdrenoCpuPageBytes();
 enum NativeAdrenoCacheOperation {NativeAdrenoClean,NativeAdrenoCleanInvalidate,NativeAdrenoInvalidate};
 IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation);
 /* The same over whole physical pages of DRAM, through the kernel's physical aperture: data cache lines are physically tagged, so this
@@ -61,9 +89,10 @@ class NativeAdrenoMemory final {
     bool read_only_=false;
     /* An import whose every page the pmap holds non-cacheable (iPadOS 27's display surfaces are write-combined): nothing to maintain. */
     bool owner_uncached_=false;
+    bool imported_wc_promoted_=false; /* promoted pinned display swapchain pages to VM_WIMG_WCOMB; restore before complete() */
     void *mapping_=nullptr;
-    NativeAdrenoPhysicalSpan *spans_=nullptr;
-    size_t bytes_=0,span_count_=0,span_capacity_=0;
+    NativeAdrenoPhysicalSpan *spans_=nullptr,*backing_spans_=nullptr;
+    size_t bytes_=0,backing_bytes_=0,span_count_=0,backing_span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
     int32_t owner_pid_=0;   /* the process that allocated a system BO or made an import, for the holders' tables */
     bool shared_=false;
@@ -81,10 +110,11 @@ public:
     /* Explicit driver budget (the caller's limit: a client's GPU address window).
      * Error may retain quarantined allocation state if complete() fails.
      * Caller always keeps this object and checks quarantined(), even on error.
-     * CPU native4K state and kernel page ABI are checked before allocation.
+     * CPU native 4 KiB / 16 KiB state and kernel page ABI are checked before allocation.
      * prepare(), raw unmapped physical segments, span/PA bounds and optional
      * physical contiguity are verified before zeroing/PoC publication. */
-    IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget);
+    IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget,size_t cpu_backing_budget=SIZE_MAX);
+    static size_t backingAllocationBytes(size_t logical_bytes);
     /* A user BO's memory from the system, as Metal's resources on iPadOS have it (pageable VM memory the GPU driver wires: a resource can be
      * made purgeable, which only VM objects can be): an IOBufferMemoryDescriptor of pageable memory with no kernel mapping, wired by
      * prepare(). The VM gives zero-filled pages and, for write-combined memory, sets the pages' attribute while it wires them, in one batch
@@ -97,7 +127,7 @@ public:
      * one: such a BO has a grant instead of a descriptor, costs the VM no page, and its client views map its physical runs. Whatever
      * the pool does not serve takes the descriptor path above. */
     IOReturn allocateSystem(size_t bytes,unsigned output_bits,size_t byte_budget,bool write_combined,
-        struct NativeAdrenoSystemPages *prepared=nullptr,bool coherent=false);
+        struct NativeAdrenoSystemPages *prepared=nullptr,bool coherent=false,size_t cpu_backing_budget=SIZE_MAX);
     /* allocateSystem's slow part, which needs no driver state: the descriptor made and wired (the VM's zero fill and attribute) and, for
      * default-attribute pages, the zero fill written back (skipped when the GPU maps owned BOs IO-coherently). The caller does it before
      * taking the driver's lock (i14aef633e: 5454 BoAllocs held it 4.0 s, every other process's submit waiting); allocateSystem adopts it,
@@ -112,9 +142,13 @@ public:
     /* Whether any page of the spans belongs to a BO this driver allocated (allocate, allocateSystem) and has not released. */
     static bool ownsAnyPage(const NativeAdrenoPhysicalSpan *,size_t count);
     /* Pins bytes at address in task (a user task's own pages) instead of allocating; prepare() wires them until release().
-     * There is no kernel mapping: the owner keeps its CPU mapping and does its own cache maintenance around GPU use, so
-     * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
-    IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
+     * prepareImport() performs the slow descriptor creation, prepare() wiring, span walk, and pmap query outside g.lock;
+     * importTask() adopts a matching prepared import under g.lock, and discardImport() releases an unused one outside it. */
+    static IOReturn prepareImport(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
+        struct NativeAdrenoPreparedImport *out);
+    static void discardImport(struct NativeAdrenoPreparedImport *);
+    IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
+        struct NativeAdrenoPreparedImport *prepared=nullptr);
     /* Takes over a contiguous block another object owns (its kernel mapping, physical address and size), zeroed here; release() only
      * forgets it. The process address spaces' page tables come from such blocks, reserved cacheable at bring-up. */
     IOReturn borrow(void *mapping,uint64_t physical,size_t bytes);
@@ -127,6 +161,9 @@ public:
     /* An import of memory the owner maps read-only (the kernel could pin it for reading only): the GPU may read it, never write it. */
     bool readOnly() const {return read_only_;}
     bool ownerUncached() const {return owner_uncached_;}
+    /* Promotes a pinned GPU-only imported surface (e.g. display swapchain) to VM_WIMG_WCOMB so CPU reads see DRAM
+     * directly without per-frame Submit/Complete dc civac; release() restores VM_WIMG_USE_DEFAULT before imported_->complete(). */
+    IOReturn promoteImportedWriteCombined();
     /* After allocate(), before any device or client mapping: cleans and invalidates the pages and makes every CPU mapping of them
      * write-combined, so publishForDevice/acquireDeviceWrites have nothing left to do. release() restores the default attribute. */
     IOReturn makeWriteCombined();
@@ -156,7 +193,7 @@ public:
      * (int-160: 123847 pages; untagged-2319cf3e5: 685208 pages, 3.8 s of submissions), while a view of a VM object maps it with the
      * object's own attribute. The submissions' line audit still covers every object. */
     IOReturn reassertWriteCombined(uint32_t *reset) const
-    {return reassertable()?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
+    {return reassertable()?NativeAdrenoReassertWriteCombined(backing_spans_?backing_spans_:spans_,backing_spans_?backing_span_count_:span_count_,reset):kIOReturnSuccess;}
     bool backed() const {return descriptor_ || grant_ || imported_ || borrowed_;}
     /* Refuses device references/quarantine; only clears ownership after real
      * descriptor complete() succeeds. No automatic reset or resource recycling. */
@@ -181,11 +218,15 @@ public:
     bool quarantined() const {return quarantined_;}
     uint32_t deviceReferences() const {return device_references_;}
     size_t bytes() const {return bytes_;}
+    size_t backingBytes() const {return backing_bytes_;}
     size_t spanCount() const {return span_count_;}
     const NativeAdrenoPhysicalSpan *spans() const {return spans_;}
+    size_t backingSpanCount() const {return backing_spans_?backing_span_count_:span_count_;}
+    const NativeAdrenoPhysicalSpan *backingSpans() const {return backing_spans_?backing_spans_:spans_;}
     void *mapping() const {return mapping_;}
     /* Borrowed descriptor, never release independently or expose table pools
      * through clientMemoryForType. Sharing requires a separate owner/task ABI. */
     IOBufferMemoryDescriptor *descriptor() const {return descriptor_;}
+    IOMemoryDescriptor *importedDescriptor() const {return imported_;}
 };
 #endif

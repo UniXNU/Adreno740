@@ -113,6 +113,8 @@ public:
     bool timedOut(uint32_t limit_us) const;
     /* True while STOP is armed, the GPU is idle (RBBM_STATUS & ~1 == 0), and the CP is parked at RPTR == WPTR (output in *hw_wptr). */
     bool idleStuck(uint32_t *hw_wptr) const;
+    /* Re-arm an in-flight switch with a clean 0 -> cntl STOP rising edge after reprogramming SMMU_INFO and RESTORE_ADDR. */
+    bool rearm(uint32_t cntl);
     /* The switch in flight did not finish: the log row takes the CP's IB state (progress) and the registers, and the switch ends as timed out. */
     void noteTimeout(const uint32_t progress[6]);
     uint32_t readCntl() const;   /* CP_CONTEXT_SWITCH_CNTL as the hardware holds it (all ones when unreadable); STOP set means a switch is not done */

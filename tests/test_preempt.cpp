@@ -20,6 +20,14 @@ int main() {
  assert(a.releaseKeepalive() && p.order.back()==0xccdd);
  assert(a.trigger(0,true));p.now+=1000001;assert(a.timedOut(1000000));a.noteTimeout(nullptr);assert(a.stats().faulted==1);
  a.restart(1);assert(p.order.back()==0xccdd && !a.inFlight());
+ /* rearm() requires an in-flight switch; writes keepalive -> PreemptCntl(0) -> SMMU_INFO/RESTORE_ADDR -> PreemptCntl(cntl). */
+ assert(!a.rearm(0x341));
+ assert(a.trigger(0,true));p.order.clear();
+ assert(a.rearm(0x101) && p.cntl==0x101 && a.inFlight() && a.next()==0);
+ assert(p.order.size()==7 && p.order[0]==0xaabb && p.order[1]==0x08a0 && p.order[2]==0x08a1 &&
+        p.order[3]==0x08a2 && p.order[4]==0x08a3 && p.order[5]==0x08a4 && p.order[6]==0x08a0);
+ p.fail=true;assert(!a.rearm(0x001));p.fail=false;
+ a.restart(1);assert(!a.inFlight());
  p.fail=true;assert(!a.trigger(0,true) && p.order.back()==0xccdd && a.stats().faulted==2);
- assert(!a.detach());std::puts("PASS preemption GMEM, keepalive ordering, pending poll, timeout, restart and refused trigger");
+ assert(!a.detach());std::puts("PASS preemption GMEM, keepalive ordering, pending poll, rearm, timeout, restart and refused trigger");
 }

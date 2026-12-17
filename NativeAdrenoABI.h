@@ -13,6 +13,7 @@
 enum {
     NativeAdrenoAbiVersion = 2,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
+    NativeAdrenoAbiScopedMaxBuffers = 160, /* IBs and optional trailing scoped host-import descriptors (fits 4096-byte inband MIG limit with 8-byte tunnel header) */
     NativeAdrenoMethodQuery = 1,
     NativeAdrenoMethodBoAlloc = 2,
     NativeAdrenoMethodBoMap = 3,
@@ -33,8 +34,13 @@ enum {
     NativeAdrenoMethodNote = 18,
     NativeAdrenoMethodSubmitManifest = 19,
     NativeAdrenoMethodGetSurfaceGen = 20,
+    NativeAdrenoMethodSubmitManifestFlex = 21,
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
+    NativeAdrenoAbiMaxManifestFlexBuffers = 32,
+    NativeAdrenoAbiMaxManifestFlexAccesses = 160,
+    NativeAdrenoAbiMaxManifestFlexEntries = 168,
+    NativeAdrenoAbiMaxManifestFlexWireBytes = 4080,
     NativeAdrenoAbiMetadataBytes = 64
 };
 struct NativeAdrenoAbiParams {
@@ -51,6 +57,7 @@ enum {
     NativeAdrenoParamsSubmitManifest = 8,  /* Method 19 (NativeAdrenoAbiSubmitManifest) accepted for OBS-3 / OPT-A1 */
     NativeAdrenoParamsSubmitManifestSeed = 16, /* Method 19 carries 24 B cpu_tag entries (P0-B1) + Method 20 GetSurfaceGen (3D-4) */
     NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
+    NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21: variable-packed SubmitManifestFlex (up to 32 IBs + 160 24B HasCpuTags accesses, <= 4080 B) */
     NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
     NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
 };
@@ -86,18 +93,39 @@ struct NativeAdrenoAbiBoMapReply {
 struct NativeAdrenoAbiBoFree {
     uint64_t handle;
 };
+#if defined(__cplusplus)
+static constexpr uint32_t NativeAdrenoSubmitScopedImports = 0x80000000u;   /* reserved flag: buffers[buffer_count .. +import_count-1] describe touched host imports */
+static constexpr uint32_t NativeAdrenoSubmitScopedImportMask = 0x0000ffffu;
+static constexpr uint32_t NativeAdrenoScopedImportRead = 1u;               /* read-only: CPU publish before submit if non-coherent, skip acquire */
+static constexpr uint32_t NativeAdrenoScopedImportScanoutWrite = 2u;       /* GPU-written DPU-scanout-only import (no CPU R/W): hold VM ref, skip CPU publish & acquire unless gpu-maint-all=1 */
+static constexpr uint32_t NativeAdrenoScopedImportReadWrite = 3u;          /* read+write: CPU publish before submit and acquire on complete */
+#else
+#define NativeAdrenoSubmitScopedImports 0x80000000u
+#define NativeAdrenoSubmitScopedImportMask 0x0000ffffu
+#define NativeAdrenoScopedImportRead 1u
+#define NativeAdrenoScopedImportScanoutWrite 2u
+#define NativeAdrenoScopedImportReadWrite 3u
+#endif
 struct NativeAdrenoAbiSubmitBuffer {
     uint64_t handle;
     uint64_t iova;
-    uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4 */
+    uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4; or access mode (1 read, 2 DPU scanout write, 3 read+write) for trailing scoped import entries */
 };
 struct NativeAdrenoAbiSubmit {
     uint32_t buffer_count;        /* 1..NativeAdrenoAbiMaxBuffers */
-    uint32_t reserved;            /* zero */
+    uint32_t reserved;            /* zero (legacy full-VM import maintenance), or NativeAdrenoSubmitScopedImports | import_count */
     uint64_t queue;               /* open queue; 0 is created by open() */
     uint64_t wait_fence;          /* zero or an earlier fence of this client */
     uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
     NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+};
+struct NativeAdrenoAbiSubmitScoped {
+    uint32_t buffer_count;        /* 1..NativeAdrenoAbiScopedMaxBuffers */
+    uint32_t reserved;            /* zero (legacy full-VM import maintenance), or NativeAdrenoSubmitScopedImports | import_count */
+    uint64_t queue;               /* open queue; 0 is created by open() */
+    uint64_t wait_fence;          /* zero or an earlier fence of this client */
+    uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
+    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiScopedMaxBuffers];
 };
 struct NativeAdrenoAbiMetadata {
     uint64_t handle;              /* object identity */
@@ -203,6 +231,19 @@ struct NativeAdrenoAbiSubmitManifest {
     uint64_t                           manifest_seq;    /* monotonic per-client sequence */
     struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses]; /* 40 * 24 = 960 B */
 };
+/* Variable-packed Method 21 (NativeAdrenoMethodSubmitManifestFlex, kIOUCVariableStructureSize):
+ * 48 B fixed header immediately followed by buffer_count x 24 B NativeAdrenoAbiSubmitBuffer
+ * and access_count x 24 B NativeAdrenoAbiSubmitAccess (total <= 4080 B; + 8 B tunnel hdr <= 4096 B). */
+struct NativeAdrenoAbiSubmitManifestFlexHdr {
+    uint32_t buffer_count;    /* 1..NativeAdrenoAbiMaxManifestFlexBuffers (32) */
+    uint32_t access_count;    /* 0..NativeAdrenoAbiMaxManifestFlexAccesses (160); buffer_count + access_count <= 168 */
+    uint32_t manifest_flags;  /* bit0 HAS, bit1 COMPLETE, bit2 HAS_CPU_TAGS, bits[15:8] reasons */
+    uint32_t reserved;        /* zero */
+    uint64_t queue;           /* open queue; 0 is created by open() */
+    uint64_t wait_fence;      /* zero or an earlier fence of this client */
+    uint64_t wait_timeout_ns; /* used only when wait_fence is nonzero */
+    uint64_t manifest_seq;    /* monotonic per-client sequence */
+};
 struct NativeAdrenoAbiSurfaceGenQuery {
     uint64_t handle;          /* client BO handle from BoImport */
 };
@@ -239,10 +280,17 @@ static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 24, "ABI manifest access layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080, "ABI submit manifest layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) == 48, "ABI submit manifest flex header layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) + 24 * NativeAdrenoAbiMaxManifestFlexEntries ==
+              NativeAdrenoAbiMaxManifestFlexWireBytes, "ABI submit manifest flex max wire bytes");
+static_assert(NativeAdrenoAbiMaxManifestFlexWireBytes + 8 <= 4096,
+              "ABI submit manifest flex plus tunnel header fits XNU io_struct_inband_t");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8, "ABI surface gen query layout");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenReply) == 8, "ABI surface gen reply layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitScoped) == 32 + 24 * NativeAdrenoAbiScopedMaxBuffers, "ABI scoped submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitScoped) + 8 <= 4096, "ABI scoped submit plus tunnel header fits XNU io_struct_inband_t");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");

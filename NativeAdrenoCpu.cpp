@@ -17,6 +17,18 @@ extern "C" boolean_t pmap_valid_address(uint64_t physical);
 static inline bool kernelPage(uint64_t physical) {return pmap_valid_address(physical)!=0;}
 extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
+struct NativeAdrenoUplPageInfo {
+    ppnum_t phys_addr;
+    uint32_t flags;
+};
+struct NativeAdrenoUnifiedPageList {
+    struct {
+        NativeAdrenoUplPageInfo *upl_info;
+        unsigned int upl_size;
+    } upl;
+    uint8_t type; /* 0 = UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY */
+};
+extern "C" void pmap_batch_set_cache_attributes(const NativeAdrenoUnifiedPageList *,unsigned int) __attribute__((weak));
 /* Time and bytes of every CPU cache maintenance pass (the board page shows them per submission), and the pages user BOs made
  * write-combined: [0] ticks, [1] bytes, [2] longest pass in ticks, [3] passes, [4] write-combined pages now. */
 extern "C" {volatile uint64_t native_adreno_cache_stats[5];}
@@ -37,7 +49,7 @@ bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans,size_t coun
             /* Outside the kernel's DRAM (device memory such as the firmware framebuffer): never cached. */
             if(!kernelPage(page))continue;
             /* Write-combined, device, posted and real-time attributes all carry VM_MEM_NOT_CACHEABLE; write-through does not. */
-            if(!(pmap_cache_attributes((ppnum_t)(page>>12))&VM_MEM_NOT_CACHEABLE))return false;
+            if(!(pmap_cache_attributes((ppnum_t)(page/NativeAdrenoCpuPageBytes()))&VM_MEM_NOT_CACHEABLE))return false;
         }
     return true;
 }
@@ -51,7 +63,9 @@ static void noteMaintenance(uint64_t began,size_t bytes)
     while(ticks>longest && !__atomic_compare_exchange_n(&native_adreno_cache_stats[2],&longest,ticks,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
 }
 
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+size_t NativeAdrenoCpuPageBytes() { return PAGE_SIZE; }
+
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 {
     if(!out)return kIOReturnBadArgument;
     *out={};
@@ -63,9 +77,7 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
     out->kernel_page_bytes=page_size;
     out->kernel_map_page_bytes=vm_map_page_size(kernel_map);
     enable_preemption();
-    bool native=PAGE_SIZE==4096 && out->kernel_page_bytes==4096 && out->kernel_map_page_bytes==4096 &&
-        ((out->tcr>>14)&3)==0 && ((out->tcr>>30)&3)==2 &&
-        (out->sctlr&1) && (out->ttbr1&UINT64_C(0x0000fffffffff000));
+    const bool native=NativeAdrenoCpuGeometryMatches(*out,PAGE_SIZE);
     return native?kIOReturnSuccess:kIOReturnUnsupported;
 }
 static IOReturn maintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
@@ -212,23 +224,25 @@ IOReturn walkPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,si
 struct ReadCleanJob {
     const NativeAdrenoPhysicalSpan *spans;
     size_t count,offset,bytes;
+    NativeAdrenoCacheOperation op;
     IOReturn status;
 };
-thread_call_t gReadCleanWorker=nullptr;
+thread_call_t gReadCleanWorkers[3]={nullptr,nullptr,nullptr};
 bool gReadCleanWorkerBusy=false;
 void runReadCleanTail(thread_call_param_t,thread_call_param_t context)
 {
     auto &job=*static_cast<ReadCleanJob *>(context);
-    job.status=walkPhysicalSpans(job.spans,job.count,job.offset,job.bytes,NativeAdrenoClean);
+    job.status=walkPhysicalSpans(job.spans,job.count,job.offset,job.bytes,job.op);
 }
-thread_call_t ensureReadCleanWorker()
+thread_call_t ensureReadCleanWorker(unsigned idx)
 {
-    thread_call_t worker=__atomic_load_n(&gReadCleanWorker,__ATOMIC_ACQUIRE);
+    if(idx>=3u)return nullptr;
+    thread_call_t worker=__atomic_load_n(&gReadCleanWorkers[idx],__ATOMIC_ACQUIRE);
     if(worker)return worker;
-    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,THREAD_CALL_PRIORITY_USER);
+    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,THREAD_CALL_PRIORITY_HIGH);
     if(!worker)return nullptr;
     thread_call_t empty=nullptr;
-    if(!__atomic_compare_exchange_n(&gReadCleanWorker,&empty,worker,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {
+    if(!__atomic_compare_exchange_n(&gReadCleanWorkers[idx],&empty,worker,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {
         thread_call_free(worker);
         return empty;
     }
@@ -242,19 +256,38 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
     const uint64_t began=mach_absolute_time();
     IOReturn status=kIOReturnSuccess;
     bool idle=false;
-    if(op==NativeAdrenoClean && bytes>=2u*1024u*1024u && ml_get_interrupts_enabled() &&
+    if(bytes>=512u*1024u && ml_get_interrupts_enabled() &&
         !ml_at_interrupt_context() && !get_preemption_level() &&
         __atomic_compare_exchange_n(&gReadCleanWorkerBusy,&idle,true,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
-        thread_call_t worker=ensureReadCleanWorker();
-        if(worker) {
-            const size_t head=(bytes/2u)&~size_t(4095u);
-            ReadCleanJob tail{spans,count,offset+head,bytes-head,kIOReturnNotReady};
+        const unsigned wantWorkers=(bytes>=2u*1024u*1024u)?3u:1u;
+        thread_call_t workers[3]={nullptr,nullptr,nullptr};
+        unsigned nWorkers=0;
+        for(unsigned w=0;w<wantWorkers;++w) {
+            thread_call_t tc=ensureReadCleanWorker(w);
+            if(!tc)break;
+            workers[nWorkers++]=tc;
+        }
+        if(nWorkers) {
+            const unsigned parts=nWorkers+1u;
+            const size_t chunk=(bytes/parts)&~size_t(4095u);
+            ReadCleanJob jobs[3];
+            size_t cur=offset+chunk;
+            for(unsigned w=0;w<nWorkers;++w) {
+                const size_t len=(w+1u==nWorkers)?(offset+bytes-cur):chunk;
+                jobs[w]={spans,count,cur,len,op,kIOReturnNotReady};
+                cur+=len;
+            }
             __asm__ volatile("dsb sy":::"memory");
-            thread_call_enter1(worker,&tail);
-            status=walkPhysicalSpans(spans,count,offset,head,op);
-            if(thread_call_cancel_wait(worker)) {if(!status)runReadCleanTail(nullptr,&tail); else tail.status=status;}
+            for(unsigned w=0;w<nWorkers;++w)thread_call_enter1(workers[w],&jobs[w]);
+            status=walkPhysicalSpans(spans,count,offset,chunk,op);
+            for(unsigned w=0;w<nWorkers;++w) {
+                if(thread_call_cancel_wait(workers[w])) {
+                    if(!status)runReadCleanTail(nullptr,&jobs[w]);
+                    else jobs[w].status=status;
+                }
+            }
             __atomic_store_n(&gReadCleanWorkerBusy,false,__ATOMIC_RELEASE);
-            if(!status)status=tail.status;
+            for(unsigned w=0;w<nWorkers;++w)if(!status)status=jobs[w].status;
         } else {
             __atomic_store_n(&gReadCleanWorkerBusy,false,__ATOMIC_RELEASE);
             status=walkPhysicalSpans(spans,count,offset,bytes,op);
@@ -274,31 +307,72 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
  * Before the pages go back to the VM they get the default attribute again. */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool write_combined)
 {
-    if(!spans || !count)return kIOReturnBadArgument;
+    const size_t cpu=NativeAdrenoCpuPageBytes();
+    if(!spans || !count || (cpu!=4096 && cpu!=16384))return kIOReturnBadArgument;
     uint64_t pages=0;
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !kernelPage(span.physical) || !kernelPage(span.physical+span.bytes-4096))return kIOReturnBadArgument;
-        pages+=span.bytes/4096;
+        if(!span.bytes || ((span.physical|span.bytes)&(cpu-1)) || span.physical>UINT64_MAX-span.bytes ||
+            !kernelPage(span.physical) || !kernelPage(span.physical+span.bytes-cpu))return kIOReturnBadArgument;
+        pages+=span.bytes/cpu;
     }
-    for(size_t i=0;i<count;++i)
-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096)
-            pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)>>12),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+    const unsigned int attr=write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT;
+    if(pages>1 && pages<=UINT32_MAX && pmap_batch_set_cache_attributes) {
+        NativeAdrenoUplPageInfo *list=IONewData(NativeAdrenoUplPageInfo,(size_t)pages);
+        if(list) {
+            uint64_t idx=0;
+            for(size_t i=0;i<count;++i)
+                for(uint64_t offset=0;offset<spans[i].bytes;offset+=cpu)
+                    list[idx++]={(ppnum_t)((spans[i].physical+offset)/cpu),0u};
+            NativeAdrenoUnifiedPageList batch{};
+            batch.upl.upl_info=list;
+            batch.upl.upl_size=(unsigned int)pages;
+            batch.type=0u;
+            pmap_batch_set_cache_attributes(&batch,attr);
+            IODeleteData(list,NativeAdrenoUplPageInfo,(size_t)pages);
+        } else {
+            NativeAdrenoUplPageInfo chunk[256];
+            unsigned int n=0;
+            for(size_t i=0;i<count;++i) {
+                for(uint64_t offset=0;offset<spans[i].bytes;offset+=cpu) {
+                    chunk[n++]={(ppnum_t)((spans[i].physical+offset)/cpu),0u};
+                    if(n==256u) {
+                        NativeAdrenoUnifiedPageList batch{};
+                        batch.upl.upl_info=chunk;batch.upl.upl_size=n;batch.type=0u;
+                        pmap_batch_set_cache_attributes(&batch,attr);
+                        n=0;
+                    }
+                }
+            }
+            if(n) {
+                NativeAdrenoUnifiedPageList batch{};
+                batch.upl.upl_info=chunk;batch.upl.upl_size=n;batch.type=0u;
+                pmap_batch_set_cache_attributes(&batch,attr);
+            }
+        }
+    } else {
+        for(size_t i=0;i<count;++i)
+            for(uint64_t offset=0;offset<spans[i].bytes;offset+=cpu)
+                pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)/cpu),attr);
+    }
     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
 {
-    if(!spans || !count || !reset)return kIOReturnBadArgument;
+    const size_t cpu=NativeAdrenoCpuPageBytes();
+    if(!spans || !count || !reset || (cpu!=4096 && cpu!=16384))return kIOReturnBadArgument;
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
+        if(!span.bytes || ((span.physical|span.bytes)&(cpu-1)) || span.physical>UINT64_MAX-span.bytes ||
+            !kernelPage(span.physical) || !kernelPage(span.physical+span.bytes-cpu))return kIOReturnBadArgument;
+    }
     const uint64_t began=mach_absolute_time();
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !kernelPage(span.physical) || !kernelPage(span.physical+span.bytes-4096))return kIOReturnBadArgument;
-        for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
-            const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
+        for(uint64_t offset=0;offset<span.bytes;offset+=cpu) {
+            const ppnum_t pn=(ppnum_t)((span.physical+offset)/cpu);
             /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view
              * dirtied reach DRAM before the GPU reads it. */
             if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);++*reset;}
@@ -312,7 +386,8 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
  * range's "mapping" is the range's physical address, and each scrub maps just the run it fills for the time it takes. */
 void *NativeAdrenoPoolMapRange(uint64_t physical,size_t bytes,void **owner)
 {
-    if(!owner || !physical || !bytes || ((physical|bytes)&4095))return nullptr;
+    /* The legacy pool scrubs, maps and recycles runs in 4 KiB units. */
+    if(NativeAdrenoCpuPageBytes()!=4096 || !owner || !physical || !bytes || ((physical|bytes)&4095))return nullptr;
     *owner=nullptr;
     return reinterpret_cast<void *>(physical);
 }

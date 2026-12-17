@@ -14,6 +14,7 @@
  * All mappings are Normal non-cacheable (Linux maps kernel BOs write-combined) and outer shareable; the CPU must use
  * a matching non-cacheable view. Bank, ASID, SMR slots and stream IDs are caller inputs. Nothing is torn down. */
 enum : uint64_t {
+    GpuZeroPageIova=0x0,
     GpuSqeIova=0x100000, GpuRingIova=0x200000, GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000,
     GpuScratchIova=0x302000,
     /* The two rings' CP preemption state (NativeAdrenoPreempt): a record per ring of PREEMPT_RECORD_SIZE (4192 KiB, what the CP
@@ -27,6 +28,7 @@ enum : uint64_t {
     GpuClientVaStart=0x100000000
 };
 enum : size_t {
+    GpuZeroPageBytes=0x10000,
     GpuSqeBytes=0x13000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
     /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
      * its save area in it, so the size is the firmware's, not ours. */
@@ -46,6 +48,7 @@ class NativeAdrenoProcessVm final {
     ArmSmmu4KContextConfig config_{};
     NativeAdrenoVm vm_;
     uint64_t handles_[GpuBufferCount]{};
+    uint64_t zero_handle_=0;
     unsigned asid_=0;
     bool attached_=false;
 public:
@@ -57,7 +60,9 @@ public:
 class NativeAdrenoGpuContext final {
     NativeAdrenoTablePages tables_;
     NativeAdrenoMemory buffers_[GpuBufferCount];
+    NativeAdrenoMemory zero_page_;
     uint64_t handles_[GpuBufferCount]{};
+    uint64_t zero_handle_=0;
     NativeAdrenoSmmuContext smmu_;
     NativeAdrenoVm vm_;
     unsigned input_bits_=0;
@@ -74,6 +79,7 @@ public:
     /* The GPU address size of every table of this bank (ias). */
     unsigned inputBits() const {return input_bits_;}
     const NativeAdrenoMemory &buffer(unsigned index) const {return buffers_[index];}
+    const NativeAdrenoMemory &zeroPage() const {return zero_page_;}
     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
     /* From now on the bank's TTBR0 may hold a process table: the kernel table's updates stop comparing the bank's TTBR0 with it. */
     IOReturn enableSwitching();

@@ -20,7 +20,7 @@ bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans, size_t cou
 extern "C" volatile uint32_t native_adreno_io_coherent;
 extern "C" volatile uint32_t native_adreno_coherent_skips[4];
 extern "C" uint32_t native_adreno_submit_count(void);
-extern "C" volatile uint32_t native_adreno_method_stats[20][4];
+extern "C" volatile uint32_t native_adreno_method_stats[22][4];
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 static std::vector<std::vector<uint64_t>> rejected;
 extern "C" void native_adreno_submit_rejected(uint32_t stage,uint32_t index,uint32_t status,
@@ -30,7 +30,7 @@ extern "C" void native_adreno_submit_rejected(uint32_t stage,uint32_t index,uint
 }
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
@@ -716,7 +716,7 @@ int main()
         NativeAdrenoAbiQueueReply after{};
         CHECK(p.client.createQueue(&after)==kIOReturnNotReady);
     }
-    CHECK(native_adreno_submit_count() == native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0]);
+    CHECK(native_adreno_submit_count() == native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0]);
     CHECK(native_adreno_submit_count() >= 1u);
     /* R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + mapBo WB-IS coherence safety checks. */
     {
@@ -816,6 +816,117 @@ int main()
         native_adreno_owned_coherent = saved_owned;
         native_adreno_import_rw_coherent = saved_imp;
         std::puts("PASS R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + WB-IS mapBo safety");
+    }
+    /* Scoped import ABI + dual-size Submit ABI (3104-byte 128-entry NativeAdrenoAbiSubmit & 3872-byte 160-entry NativeAdrenoAbiSubmitScoped):
+     * supports mode 1 (read), mode 2 (DPU scanout write), mode 3 (read+write), zeroes trailing 32 entries on 3104-byte frames,
+     * and enforces exact entry bounds per frame size. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);rejected.clear();
+        static_assert(NativeAdrenoAbiMaxBuffers==128,"legacy ABI buffer limit");
+        static_assert(NativeAdrenoAbiScopedMaxBuffers==160,"scoped ABI buffer limit");
+        static_assert(sizeof(NativeAdrenoAbiSubmit)==3104,"128-buffer 3104-byte submit frame");
+        static_assert(sizeof(NativeAdrenoAbiSubmitScoped)==3872,"160-buffer 3872-byte submit frame");
+        static_assert(sizeof(NativeAdrenoAbiSubmitScoped)+8<=4096,"inband MIG size");
+        void *task=reinterpret_cast<void *>(0x77);
+        NativeAdrenoAbiBoAllocReply imp[4]{},ib{};
+        for(unsigned i=0;i<4;++i) {
+            NativeAdrenoAbiBoImport req{0x10000000+0x10000ull*i,2*4096};
+            CHECK(p.client.importBo(&req,task,&imp[i])==kIOReturnSuccess);
+            NativeAdrenoAbiBoMap m{imp[i].handle,0x804000+0x2000ull*i,3,0,2,0};
+            NativeAdrenoAbiBoMapReply mr{};
+            CHECK(p.client.mapBo(&m,&mr)==kIOReturnSuccess);
+        }
+        NativeAdrenoAbiBoAlloc iba{4096,12,1};
+        CHECK(p.client.allocBo(&iba,&ib)==kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ibm{ib.handle,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply ibmr{};
+        CHECK(p.client.mapBo(&ibm,&ibmr)==kIOReturnSuccess);
+        NativeAdrenoAbiSubmitScoped s{};s.buffer_count=1;s.buffers[0]={ib.handle,0x800000,256};
+        NativeAdrenoAbiSubmitReply reply{};
+        s.reserved=NativeAdrenoSubmitScopedImports|0x00010001u;
+        CHECK(p.client.submitScoped(&s,&reply,&ringclock)==kIOReturnBadArgument && rejected.size()==1 && rejected.back()[0]==NativeAdrenoSubmitRequest);
+        s.reserved=NativeAdrenoSubmitScopedImports|uint32_t(NativeAdrenoAbiScopedMaxBuffers);
+        CHECK(p.client.submitScoped(&s,&reply,&ringclock)==kIOReturnBadArgument && rejected.size()==2 && rejected.back()[0]==NativeAdrenoSubmitRequest);
+        s.reserved=NativeAdrenoSubmitScopedImports|1u;
+        s.buffers[1]={imp[0].handle,4096,3};
+        CHECK(p.client.submitScoped(&s,&reply,&ringclock)==kIOReturnBadArgument && rejected.size()==3 && rejected.back()[0]==NativeAdrenoSubmitWireSize);
+        s.buffers[1]={imp[0].handle,0,0};
+        CHECK(p.client.submitScoped(&s,&reply,&ringclock)==kIOReturnBadArgument && rejected.size()==4 && rejected.back()[0]==NativeAdrenoSubmitWireSize);
+        s.buffers[1]={imp[0].handle,0,4};
+        CHECK(p.client.submitScoped(&s,&reply,&ringclock)==kIOReturnBadArgument && rejected.size()==5 && rejected.back()[0]==NativeAdrenoSubmitWireSize);
+        s.buffers[1]={ib.handle,0,3};
+        CHECK(p.client.submitScoped(&s,&reply,&ringclock)==kIOReturnBadArgument && rejected.size()==6 && rejected.back()[0]==NativeAdrenoSubmitHandle);
+
+        s.reserved=NativeAdrenoSubmitScopedImports|3u;
+        s.buffers[1]={imp[0].handle,0,NativeAdrenoScopedImportReadWrite};
+        s.buffers[2]={imp[1].handle,0,NativeAdrenoScopedImportRead};
+        s.buffers[3]={imp[2].handle,0,NativeAdrenoScopedImportScanoutWrite};
+        const size_t before=fixture.physical_bytes;
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&s,sizeof(s),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+4*4096);
+        NativeAdrenoAbiBoFree freeScanout{imp[2].handle};
+        CHECK(p.client.freeBo(&freeScanout)==kIOReturnBusy);
+        fencemem[1]=reply.fence;
+        NativeAdrenoAbiWaitFence w{reply.fence,UINT64_C(1000000)};
+        CHECK(p.client.waitFence(&w,&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+6*4096);
+        s.reserved=NativeAdrenoSubmitScopedImports|1u;
+        s.buffers[1]={imp[2].handle,0,NativeAdrenoScopedImportScanoutWrite};
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&s,sizeof(s),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+6*4096);
+        fencemem[1]=reply.fence;w.fence=reply.fence;
+        CHECK(p.client.waitFence(&w,&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+6*4096);
+        native_adreno_maint_all=1;
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&s,sizeof(s),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+14*4096);
+        fencemem[1]=reply.fence;w.fence=reply.fence;
+        CHECK(p.client.waitFence(&w,&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+22*4096);
+        native_adreno_maint_all=0;
+        s.reserved=NativeAdrenoSubmitScopedImports;
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&s,sizeof(s),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+22*4096);
+        fencemem[1]=reply.fence;w.fence=reply.fence;
+        CHECK(p.client.waitFence(&w,&ringclock)==kIOReturnSuccess);
+        CHECK(fixture.physical_bytes==before+22*4096);
+
+        /* Dual-size dispatch: 3872-byte 160-entry frame followed by 3104-byte 128-entry frame. */
+        NativeAdrenoAbiSubmitScoped full{};
+        full.buffer_count=160;
+        for(unsigned i=0;i<160;++i)full.buffers[i]={ib.handle,0x800000,64};
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&full,sizeof(full),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        fencemem[1]=reply.fence;w.fence=reply.fence;
+        CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&w,sizeof(w),nullptr,0,&ringclock)==kIOReturnSuccess);
+
+        NativeAdrenoAbiSubmit legacy{};
+        legacy.buffer_count=128;
+        for(unsigned i=0;i<128;++i)legacy.buffers[i]={ib.handle,0x800000,64};
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&legacy,sizeof(legacy),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        fencemem[1]=reply.fence;w.fence=reply.fence;
+        CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&w,sizeof(w),nullptr,0,&ringclock)==kIOReturnSuccess);
+
+        rejected.clear();
+        legacy.buffer_count=129;reply={99};
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&legacy,sizeof(legacy),&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument && reply.fence==99);
+        CHECK(rejected.size()==1 && rejected[0][0]==NativeAdrenoSubmitRequest && rejected[0][5]==129);
+
+        rejected.clear();
+        legacy.buffer_count=128;legacy.reserved=NativeAdrenoSubmitScopedImports|1u;
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&legacy,sizeof(legacy),&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument);
+        CHECK(rejected.size()==1 && rejected[0][0]==NativeAdrenoSubmitRequest);
+
+        legacy.buffer_count=127;legacy.reserved=NativeAdrenoSubmitScopedImports|1u;
+        legacy.buffers[127]={imp[1].handle,0,NativeAdrenoScopedImportRead};
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&legacy,sizeof(legacy),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        fencemem[1]=reply.fence;w.fence=reply.fence;
+        CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&w,sizeof(w),nullptr,0,&ringclock)==kIOReturnSuccess);
+
+        rejected.clear();
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&legacy,sizeof(legacy)-1,&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument);
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&full,sizeof(legacy)+1,&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument);
+        CHECK(rejected.size()==2 && rejected[0][0]==NativeAdrenoSubmitTransport && rejected[1][0]==NativeAdrenoSubmitTransport);
+
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
     }
     std::printf("PASS: 1 complete user-client transaction with pre-submit wait, 1 CPU mapping lease block, 1 queue lifecycle block, 3 metadata refusals, 1 dispatched transaction, 6 dispatch size/argument refusals, 6 allocation refusals, 7 map refusals and 1 poisoned-commit retention case, 1 two-client shared-ring block with 8 scope/window refusals, 1 late-client first-scope block over software SMMU/CP peers\n");
 }
