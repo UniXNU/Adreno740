@@ -34,6 +34,8 @@ extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Tar
 extern "C" void native_adreno_disarm_display_watch(void);
 /* Lock-free hardware ring fence progress + recovery epoch reader for contended GopFramebuffer follow-up checks. */
 extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch);
+/* Lock-free dual-ring (ring 0 and ring 1) submitted/hardware fence reader for GopFramebuffer. */
+extern "C" bool native_adreno_both_rings_fences(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw);
 /* Coherence samples (int-070): [0] submissions sampled; [1..3] the last one's first IB word through the kernel's cacheable alias,
  * through DRAM before and through DRAM after the CPU cache maintenance of every mapped BO (~0 when unreadable); [4] samples whose
  * three values differ and [5..7] the first such sample. */
@@ -379,6 +381,7 @@ public:
     /* M4.9 R2-1: software-retired fence status clamping strictly against ALL job.active entries
      * (NEVER advances past an active job before release(*job) + acquireImportedScoped() finished). */
     bool softwareFenceStatus(uint32_t *submitted,uint32_t *global_retired,uint32_t ring_retired[2]) const;
+    bool bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) const;
     uint32_t recoveryEpoch() const {return recovery_epoch_;}
     bool preemptDead() const {return preempt_dead_;}
     bool poisoned() const {return poisoned_;}

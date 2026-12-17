@@ -443,6 +443,21 @@ bool NativeAdrenoSubmit::hwRingDoneLockFree(uint32_t done[2],uint32_t *recovery_
     if(recovery_epoch)*recovery_epoch=__atomic_load_n(&recovery_epoch_,__ATOMIC_ACQUIRE);
     return true;
 }
+bool NativeAdrenoSubmit::bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) const
+{
+    if(!r0_sub || !r0_hw || !r1_sub || !r1_hw)return false;
+    uint32_t done[2]={0,0};
+    if(!hwRingDoneLockFree(done,nullptr))return false;
+    const unsigned count=__atomic_load_n(&ring_count_,__ATOMIC_ACQUIRE);
+    const uint32_t s0=rings_[0]?rings_[0]->lastSubmitted():0;
+    const uint32_t s1=(count>1 && rings_[1])?rings_[1]->lastSubmitted():0;
+    if(!s0 && !s1)return false;
+    *r0_sub=s0;
+    *r0_hw=s0?done[0]:0;
+    *r1_sub=s1;
+    *r1_hw=s1?done[1]:0;
+    return true;
+}
 void NativeAdrenoSubmit::checkDisplayWatchLockFree()
 {
     if(!__atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE))return;
