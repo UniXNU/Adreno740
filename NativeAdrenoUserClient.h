@@ -72,8 +72,9 @@ class NativeAdrenoUserClient final {
      * takes: the foreground value while the process renders visible UI and the background one otherwise (the process's GPU role). */
     int32_t priority_foreground_=-1,priority_background_=-1;
     uint32_t priority_told_=0;
-    NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
-    NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
+    NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiScopedMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
+    NativeAdrenoSubmitImport submit_imports_[NativeAdrenoAbiScopedMaxBuffers]{};
+    NativeAdrenoAbiSubmitScoped submit_request_{};   /* the submit request as copied in, for the same reason */
     NativeAdrenoAbiSubmitManifest submit_manifest_request_{}; /* Method 19 wire record, off kernel stack */
     NativeAdrenoSubmitManifest submit_manifest_snapshot_{};   /* Method 19 resolved snapshot, off kernel stack */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
@@ -140,19 +141,26 @@ public:
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
      * because it has no task (the kernel mailbox path cannot import). */
-    IOReturn importBo(const NativeAdrenoAbiBoImport *,void *task,NativeAdrenoAbiBoAllocReply *);
+    IOReturn importBo(const NativeAdrenoAbiBoImport *,void *task,NativeAdrenoAbiBoAllocReply *,
+        NativeAdrenoPreparedImport *prepared=nullptr);
     /* Unmaps if still mapped, then releases the backing object. A failure at
      * either step keeps the entry live and unmapped where possible. */
     IOReturn freeBo(const NativeAdrenoAbiBoFree *);
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
+    IOReturn submitScoped(const NativeAdrenoAbiSubmitScoped *,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
     IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn submitManifestFlex(const void *input,size_t input_size,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
     IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
 private:
-    IOReturn submitInner(const NativeAdrenoAbiSubmit *,const NativeAdrenoSubmitManifest *,
-        NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    uint64_t blocked_scanout_surface_=0;
+    IOReturn submitInner(const NativeAdrenoAbiSubmitScoped *,uint32_t max_buffers,
+        const NativeAdrenoSubmitManifest *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
 public:
+    uint64_t blockedScanoutSurface() const {return blocked_scanout_surface_;}
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
     IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
     IOReturn createQueue(NativeAdrenoAbiQueueReply *);

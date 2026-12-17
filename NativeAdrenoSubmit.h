@@ -8,11 +8,15 @@
 #include <string.h>
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
-enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
+enum : size_t {NativeAdrenoSubmitMaxBuffers=160};
 struct NativeAdrenoSubmitBuffer {
     uint64_t handle;
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
+};
+struct NativeAdrenoSubmitImport {
+    uint64_t handle;   /* VM mapping handle from NativeAdrenoVm::map */
+    uint32_t mode;     /* 1 = read, 2 = DPU scanout write (skip CPU maint unless gpu-maint-all=1), 3 = read+write */
 };
 /* OPT-E1: per-surface producer fence query result for GopFramebuffer direct scanout. */
 struct NativeAdrenoSurfaceFenceInfo {
@@ -28,6 +32,10 @@ struct NativeAdrenoSurfaceFenceInfo {
 extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx);
 extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface);
 extern "C" void native_adreno_disarm_display_watch(void);
+/* Lock-free hardware ring fence progress + recovery epoch reader for contended GopFramebuffer follow-up checks. */
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch);
+/* Lock-free dual-ring (ring 0 and ring 1) submitted/hardware fence reader for GopFramebuffer. */
+extern "C" bool native_adreno_both_rings_fences(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw);
 /* Coherence samples (int-070): [0] submissions sampled; [1..3] the last one's first IB word through the kernel's cacheable alias,
  * through DRAM before and through DRAM after the CPU cache maintenance of every mapped BO (~0 when unreadable); [4] samples whose
  * three values differ and [5..7] the first such sample. */
@@ -100,6 +108,8 @@ private:
         uint32_t fence=0;
         size_t count=0;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+        uint8_t handle_write_import[NativeAdrenoSubmitMaxBuffers]{};   /* nonzero for CPU-acquired GPU-writable scoped host imports (mode 3) */
+        bool scoped_imports=false;
         uint64_t queue=0;
         bool active=false;
         bool retiring=false;  /* Claimed by two-phase unlocked acquireDeviceWrites() pass */
@@ -171,7 +181,7 @@ private:
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
-        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 20 ms */
+        PreemptNudgeFirstUs=300,PreemptNudgeSecondUs=2000,PreemptNudgeMax=4};   /* switch watchdog 1 s; ring-1 aging default 20 ms */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     bool defer_submit_acquire_=false; /* When IRQ fencePass is active, submit() skips dc civac jobs */
     uint64_t low_service_us_=0,low_slice_until_=0;
@@ -222,8 +232,13 @@ private:
     uint64_t ring_retired_us_[2]{};uint32_t ring_retired_fence_[2]{};   /* the newest retirement seen on each ring */
     bool attached_=false,poisoned_=false;
     uint32_t audit_tick_=0;   /* submissions since attach; every eighth one audits its IB lines */
-    /* submit()'s distinct buffers and ring words: too large for the kernel stack at 128 IBs (callers serialize every method) */
+    /* submit()'s distinct buffers and ring words: too large for the kernel stack at 160 IBs (callers serialize every method) */
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
+    uint8_t scratch_import_modes_[NativeAdrenoSubmitMaxBuffers]{};
+    uint8_t scratch_write_imports_[NativeAdrenoSubmitMaxBuffers]{};
+    uint64_t scratch_import_handles_[NativeAdrenoSubmitMaxBuffers]{};
+    uint64_t scratch_gpu_write_handles_[NativeAdrenoSubmitMaxBuffers]{};
+    uint64_t retire_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     Job *find(uint32_t fence);
     Job *free();
@@ -254,6 +269,9 @@ public:
     bool preemptIrq();
     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
+    /* Lock-free hardware ring fence progress reader & display-watch trigger (safe from hard IRQ and before g.lock). */
+    bool hwRingDoneLockFree(uint32_t done[2],uint32_t *recovery_epoch=nullptr) const;
+    void checkDisplayWatchLockFree();
     /* OPT-E1: global progress plus per-ring highest pending producer fence for a scanout surface
      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
      * job with !writes_complete or zero first_pa. */
@@ -298,6 +316,9 @@ public:
     void nextIsCompositor(bool ws) {next_is_ws_=ws;}
     IOReturn submit(NativeAdrenoVm *,const NativeAdrenoSubmitBuffer *,size_t,uint64_t queue,uint32_t *fence,
         const NativeAdrenoRingClock *,const NativeAdrenoSubmitManifest *manifest=nullptr);
+    IOReturn submit(NativeAdrenoVm *,const NativeAdrenoSubmitBuffer *,size_t,uint64_t queue,uint32_t *fence,
+        const NativeAdrenoRingClock *,bool scoped_imports,const NativeAdrenoSubmitImport *imports,size_t import_count,
+        const NativeAdrenoSubmitManifest *manifest=nullptr);
     /* Turns on table switching (mode 1 or 2, see table_mode_); write installs a TTBR0 from the CPU (used by mode 1 and to leave a
      * table that is about to be freed). Only with no job outstanding. */
     IOReturn setTableSwitching(unsigned mode,IOReturn (*write)(void *,uint64_t),void *cookie);
@@ -353,9 +374,14 @@ public:
     void trackImportedSurfaceUnmap(const NativeAdrenoMemory *memory) {global_imports_.trackUnmap(memory);}
     bool hasPartialImportedAlias() const {return global_imports_.hasPartialAlias();}
     size_t partialImportedAliasPages() const {return global_imports_.partialAliasPages();}
+    bool scanoutProofCached(uint64_t mapping_serial) const {return global_imports_.scanoutProofCached(mapping_serial);}
+    NativeAdrenoScanoutPageProof auditScanoutPages(const NativeAdrenoScanoutSurface &key,const uint64_t *ptes) const {
+        return global_imports_.auditScanoutPages(key,ptes);
+    }
     /* M4.9 R2-1: software-retired fence status clamping strictly against ALL job.active entries
      * (NEVER advances past an active job before release(*job) + acquireImportedScoped() finished). */
     bool softwareFenceStatus(uint32_t *submitted,uint32_t *global_retired,uint32_t ring_retired[2]) const;
+    bool bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) const;
     uint32_t recoveryEpoch() const {return recovery_epoch_;}
     bool preemptDead() const {return preempt_dead_;}
     bool poisoned() const {return poisoned_;}

@@ -16,7 +16,7 @@ using IOByteCount=size_t;
 using addr64_t=uint64_t;
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
- kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnNotPermitted=9,kIOReturnInternalError=10;
+ kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnNotPermitted=9,kIOReturnInternalError=10,kIOReturnNotFound=11;
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000,
  kIOMemoryPageable=0x20,kIOMapWriteCombineCache=0x400;
@@ -52,6 +52,7 @@ struct MemoryFixture {
     unsigned imported=0,imports_live=0;
     unsigned physical_calls=0;size_t physical_bytes=0;   /* NativeAdrenoMaintainPhysicalPages doubles */
     IOReturn cpu_status=kIOReturnSuccess;
+    size_t cpu_page_bytes=4096;
     SegmentMode mode=Contiguous;
     std::vector<IOBufferMemoryDescriptor *> live;
     std::vector<void *> metadata;
@@ -78,14 +79,17 @@ public:
     unsigned retains=1;
     /* Pageable memory with no task, as allocateSystem asks: no kernel mapping (getBytesNoCopy is null); raw stands for its pages. */
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
-        if(task || !(options&kIOMemoryMapperNone) || !(options&kIOMemoryPageable) || alignment!=4096)std::abort();
+        if(task || !(options&kIOMemoryMapperNone) || !(options&kIOMemoryPageable) || (alignment!=4096 && alignment!=16384))std::abort();
         if(fixture.allocation_fail)return nullptr;
         if(fixture.allocation_fail_count) {--fixture.allocation_fail_count;return nullptr;}
         auto *d=new IOBufferMemoryDescriptor;
-        d->bytes=bytes;d->mask=~UINT64_C(0);d->physical_base=fixture.next_physical;d->unmapped=true;
-        fixture.next_physical+=2*bytes+0x10000;
-        if(posix_memalign(&d->raw,4096,bytes+4096))std::abort();
-        std::memset(d->raw,0,bytes+4096);
+        d->bytes=bytes;d->mask=~UINT64_C(0);
+        const uint64_t align=alignment;
+        fixture.next_physical=(fixture.next_physical+align-1)&~(align-1);
+        d->physical_base=fixture.next_physical;d->unmapped=true;
+        fixture.next_physical=(fixture.next_physical+2*bytes+0x10000+align-1)&~(align-1);
+        if(posix_memalign(&d->raw,alignment,bytes+alignment))std::abort();
+        std::memset(d->raw,0,bytes+alignment);
         ++fixture.created;++fixture.pageable;if(options&kIOMapWriteCombineCache)++fixture.write_combined_entries;
         fixture.live.push_back(d);return d;
     }
@@ -96,10 +100,12 @@ public:
         if(fixture.allocation_fail_count) {--fixture.allocation_fail_count;return nullptr;}
         if(fixture.contiguous_limit && (options&kIOMemoryPhysicallyContiguous) && bytes>fixture.contiguous_limit)return nullptr;
         auto *d=new IOBufferMemoryDescriptor;
+        const size_t align=fixture.cpu_page_bytes>=16384?16384:4096;
+        fixture.next_physical=(fixture.next_physical+align-1)&~uint64_t(align-1);
         d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
-        fixture.next_physical+=2*bytes+0x10000;
-        if(posix_memalign(&d->raw,4096,bytes+4096))std::abort();
-        std::memset(d->raw,0xa5,bytes+4096);++fixture.created;fixture.live.push_back(d);return d;
+        fixture.next_physical=(fixture.next_physical+2*bytes+0x10000+align-1)&~uint64_t(align-1);
+        if(posix_memalign(&d->raw,align,bytes+align))std::abort();
+        std::memset(d->raw,0xa5,bytes+align);++fixture.created;fixture.live.push_back(d);return d;
     }
     IOReturn prepare() {++fixture.prepared;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
     IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
@@ -113,10 +119,12 @@ public:
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
         ++fixture.segment_calls;*length=bytes-offset;
+        const size_t cpu=fixture.cpu_page_bytes>=16384?16384:4096;
         uint64_t base=physical_base,physical=base+offset;
         if(fixture.mode==Scattered || (fixture.mode==ScatterUnlessContiguous && !contiguous)) {
-            physical=base+2*offset;
-            if(fixture.mode==ScatterUnlessContiguous)*length=4096;
+            const size_t idx=offset/cpu,sub=offset%cpu;
+            physical=base+2*idx*cpu+sub;
+            if(fixture.mode==ScatterUnlessContiguous || cpu>4096)*length=cpu-sub;
         }
         if(fixture.mode==Paired)physical=base+offset+((offset/8192)*4096);
         if(offset==4096) {

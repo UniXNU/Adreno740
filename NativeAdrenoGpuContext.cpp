@@ -42,6 +42,12 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         buffers_[i].declareShared();
     }
     if(!status) {
+        /* 64 KiB read-only zero page at VA 0x0..0xFFFF (null-CBV soft-fault parity). */
+        status=zero_page_.allocate(GpuZeroPageBytes,report->output_bits,true,GpuZeroPageBytes);
+        if(!status)status=zero_page_.declareSynchronized();
+        zero_page_.declareShared();
+    }
+    if(!status) {
         step(Prepare);
         const uint64_t aperture=UINT64_C(1)<<input_bits_;
         status=smmu_.prepare(&tables_,0,0,aperture,size_t(aperture/4096),bank,asid,1000,report->output_bits,input_bits_);
@@ -72,7 +78,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     }
     if(!status) {
         step(Map);
-        /* adreno_fw_create_bo maps the SQE MSM_BO_GPU_READONLY without NOEXEC; every other kernel BO read/write. */
+        /* adreno_fw_create_bo maps the SQE MSM_BO_GPU_READONLY without NOEXEC; every other kernel BO read/write.
+         * Map the 64 KiB read-only zero page at VA 0x0..0xFFFF (read-only, no execute) for null-CBV reads. */
+        status=vm_.map(&zero_page_,0,GpuZeroPageIova,1u,0,2,&zero_handle_);
         for(unsigned i=0;!status && i<GpuBufferCount;++i)
             status=vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&handles_[i]);
         report->spans=uint32_t(vm_.spanCount());
@@ -125,6 +133,7 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
         if(status)native_adreno_table_switches[7]=0x30|uint32_t(p->vm_.lastResult().operation)<<8;
         if(!status)p->attached_=true;
     }
+    if(!status)status=p->vm_.map(&zero_page_,0,GpuZeroPageIova,1u,0,2,&p->zero_handle_);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
         native_adreno_table_switches[7]=4+i;
         status=p->vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&p->handles_[i]);
@@ -134,6 +143,7 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
         /* Nothing ran on the table: undo what can be undone; a poisoned VM keeps its memory. */
         if(!p->vm_.poisoned()) {
             bool clean=true;
+            if(p->zero_handle_) {if(p->vm_.unmap(p->zero_handle_))clean=false;else p->zero_handle_=0;}
             for(auto &h:p->handles_)if(h) {if(p->vm_.unmap(h))clean=false;else h=0;}
             if(clean && p->attached_ && p->vm_.detach())clean=false;
             if(clean && !p->tables_.release()) {delete p;return status;}
@@ -153,7 +163,8 @@ IOReturn NativeAdrenoGpuContext::destroyVm(NativeAdrenoProcessVm *p)
 {
     if(!p || !p->attached_)return kIOReturnBadArgument;
     IOReturn status=kIOReturnSuccess;
-    for(auto &h:p->handles_)if(h) {status=p->vm_.unmap(h);if(status)break;h=0;}
+    if(p->zero_handle_) {status=p->vm_.unmap(p->zero_handle_);if(!status)p->zero_handle_=0;}
+    for(auto &h:p->handles_)if(!status && h) {status=p->vm_.unmap(h);if(status)break;h=0;}
     if(!status)status=p->vm_.invalidateAsid();
     if(!status)status=p->vm_.detach();
     if(!status) {

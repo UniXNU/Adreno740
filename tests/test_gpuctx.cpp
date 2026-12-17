@@ -8,7 +8,7 @@
 #include <cstring>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *state)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *state)
 {CHECK(state);*state={};return kIOReturnSuccess;}
 /* Maintenance through a kernel mapping: every call, with its operation and size. */
 struct Call {void *mapping;size_t bytes;unsigned op;};
@@ -53,22 +53,23 @@ int main()
     size_t kib=0;
     for(unsigned i=0;i<GpuBufferCount;++i) {CHECK(context.buffer(i).synchronized());kib+=context.buffer(i).bytes()>>10;}
     CHECK(kib==8548);   /* what every submission used to clean and invalidate in each process table */
-    /* Each buffer: the zero fill cleaned, then cleaned and dropped as it is declared; the map into the kernel table adds nothing. */
+    CHECK(context.zeroPage().synchronized() && context.zeroPage().bytes()==GpuZeroPageBytes);
+    /* Each buffer + 64 KiB RO zero page: the zero fill cleaned, then cleaned and dropped as it is declared; the map into the kernel table adds nothing. */
     CHECK(onBuffers(context,0,NativeAdrenoClean)==GpuBufferCount && onBuffers(context,0,NativeAdrenoCleanInvalidate)==GpuBufferCount &&
         onBuffers(context,0,NativeAdrenoInvalidate)==0);
-    CHECK(native_adreno_sync_skips[0]==GpuBufferCount);
+    CHECK(native_adreno_sync_skips[0]==GpuBufferCount+1);
     CHECK(context.enableSwitching()==kIOReturnSuccess);
-    /* A process address space maps every buffer at its fixed address and no CPU cache line is touched for it. */
+    /* A process address space maps every buffer plus the 64 KiB RO zero page at its fixed address and no CPU cache line is touched. */
     NativeAdrenoProcessVm *space=nullptr;
     size_t mark=calls.size();
-    CHECK(context.createVm(&space)==kIOReturnSuccess && space && space->vm() && space->vm()->objectCount()==GpuBufferCount);
+    CHECK(context.createVm(&space)==kIOReturnSuccess && space && space->vm() && space->vm()->objectCount()==GpuBufferCount+1);
     for(unsigned op=NativeAdrenoClean;op<=NativeAdrenoInvalidate;++op)CHECK(onBuffers(context,mark,op)==0);
-    CHECK(native_adreno_sync_skips[0]==2*GpuBufferCount);
-    /* A submission's pass over that table: nothing to visit, eleven mappings left alone. */
+    CHECK(native_adreno_sync_skips[0]==2*(GpuBufferCount+1));
+    /* A submission's pass over that table: nothing to visit, twelve mappings left alone. */
     const uint64_t left=native_adreno_maint_kind[NativeAdrenoKindDriver][2],visited=native_adreno_maint_walk[1];
     mark=calls.size();
     CHECK(space->vm()->publishMapped()==kIOReturnSuccess && calls.size()==mark);
-    CHECK(native_adreno_maint_kind[NativeAdrenoKindDriver][2]==left+GpuBufferCount && native_adreno_maint_walk[1]==visited);
+    CHECK(native_adreno_maint_kind[NativeAdrenoKindDriver][2]==left+GpuBufferCount+1 && native_adreno_maint_walk[1]==visited);
     /* The probe's store goes through the kernel's mapping of the scratch page: that page is cleaned there. */
     uint64_t handle=0,iova=0;size_t bytes=0;
     mark=calls.size();

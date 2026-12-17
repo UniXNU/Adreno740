@@ -10,7 +10,7 @@ extern "C" volatile uint32_t native_adreno_bo_owners[24][4],native_adreno_import
 static int self_pid=7;
 extern "C" int proc_selfpid() {return self_pid;}
 static unsigned attribute_calls,physical_calls;
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out) {CHECK(out);*out={};return kIOReturnSuccess;}
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out) {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation)
 {CHECK(mapping && bytes && !(((uintptr_t)mapping|bytes)&4095));++fixture.cache_calls;return kIOReturnSuccess;}
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool)
@@ -94,6 +94,41 @@ int main()
     CHECK(native_adreno_import_owners[1][1]==0 && native_adreno_import_owners[1][2]==0 && native_adreno_import_owners[1][3]==(3u<<10));
     CHECK(!i1.release() && native_adreno_import_memory[0]==0 && native_adreno_import_memory[1]==0 && native_adreno_import_owners[0][2]==0);
     CHECK(fixture.imports_live==0);
-    std::puts("PASS: system BOs: no task, no kernel mapping, write-combined entry, pressure, owned-page map, release, prepared pages, holders and import accounting");
+    /* Outside-lock prepareImport / importTask adoption / discardImport + outside-lock imported releaseSystemInto. */
+    {
+        NativeAdrenoPreparedImport prep{};
+        CHECK(!NativeAdrenoMemory::prepareImport(task,0x40000000,1u<<20,40,1u<<30,&prep));
+        CHECK(prep.held() && prep.attempted && prep.status==kIOReturnSuccess && prep.bytes==(1u<<20) && !prep.read_only);
+        CHECK(fixture.imports_live==1 && native_adreno_import_memory[0]==0); /* not accounted until adopted under g.lock */
+        NativeAdrenoMemory impA;
+        self_pid=11;
+        CHECK(!impA.importTask(task,0x40000000,1u<<20,40,1u<<30,&prep));
+        CHECK(!prep.held() && impA.imported() && !impA.readOnly() && impA.bytes()==(1u<<20));
+        CHECK(native_adreno_import_memory[0]==1 && native_adreno_import_memory[1]==(1u<<10) && fixture.imports_live==1);
+        /* Device reference still blocks releaseSystemInto. */
+        NativeAdrenoSystemPages freed{};
+        CHECK(!impA.holdForDevice());
+        CHECK(impA.releaseSystemInto(&freed)==kIOReturnBusy && !freed.held() && impA.imported());
+        CHECK(!impA.retireAfterQuiescence());
+        /* Release detaches imported descriptor for outside-lock complete()+release(). */
+        CHECK(!impA.releaseSystemInto(&freed));
+        CHECK(freed.held() && freed.imported!=nullptr && !impA.imported() && !impA.backed());
+        CHECK(native_adreno_import_memory[0]==0 && native_adreno_import_memory[1]==0 && fixture.imports_live==1);
+        NativeAdrenoMemory::discardSystem(&freed);
+        CHECK(!freed.held() && fixture.imports_live==0);
+        /* Unused prepared import is discarded cleanly outside lock. */
+        CHECK(!NativeAdrenoMemory::prepareImport(task,0x50000000,64u<<10,40,1u<<30,&prep) && prep.held() && fixture.imports_live==1);
+        NativeAdrenoMemory::discardImport(&prep);
+        CHECK(!prep.held() && fixture.imports_live==0);
+        /* Failed prepareImport propagates status without retrying under lock or leaking. */
+        fixture.prepare_fail=true;
+        CHECK(NativeAdrenoMemory::prepareImport(task,0x60000000,64u<<10,40,1u<<30,&prep)==kIOReturnIOError);
+        CHECK(!prep.held() && prep.attempted && prep.status==kIOReturnIOError && fixture.imports_live==0);
+        fixture.prepare_fail=false;
+        NativeAdrenoMemory impFail;
+        CHECK(impFail.importTask(task,0x60000000,64u<<10,40,1u<<30,&prep)==kIOReturnIOError);
+        CHECK(!impFail.backed() && !prep.attempted && fixture.imports_live==0);
+    }
+    std::puts("PASS: system BOs: no task, no kernel mapping, write-combined entry, pressure, owned-page map, release, prepared pages, outside-lock import/free, holders and import accounting");
     return 0;
 }

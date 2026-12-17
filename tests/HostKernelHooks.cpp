@@ -3,6 +3,7 @@
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoPool.h"
+__attribute__((weak)) size_t NativeAdrenoCpuPageBytes() {return fixture.cpu_page_bytes;}
 extern "C" __attribute__((weak)) boolean_t PE_parse_boot_argn(const char *,void *,int) {return 0;}
 __attribute__((weak)) void NativeAdrenoNotePhase(unsigned,size_t) {}
 __attribute__((weak)) bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *,size_t) {return false;}

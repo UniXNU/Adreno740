@@ -95,8 +95,9 @@ struct NativeAdrenoSubmitManifest {
     uint32_t reasons; /* bits 0..7 wire reasons, bit 8 kernel_invalid_handle */
     uint32_t count;
     uint64_t seq;
-    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestLegacyAccesses];
+    NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestFlexAccesses];
 };
+static_assert(__is_trivially_copyable(NativeAdrenoSubmitManifest), "manifest snapshot trivially copyable");
 /* OPT-E1: physical page identity of a GPU-written mapping captured at submit time. */
 struct NativeAdrenoWriteTarget {
     uint64_t first_pa;
@@ -150,7 +151,7 @@ class NativeAdrenoVm final {
     bool alias_degraded_=false;
     bool addAliasEdge(uint32_t s1,uint32_t s2);
     void removeAliasEdgesFor(uint32_t slot);
-    void trackImportedMap(Mapping *record,uint32_t my_slot);
+    void trackImportedMap(Mapping *record,uint32_t my_slot,bool owns_any);
     void trackImportedUnmap(Mapping *record,uint32_t my_slot);
     size_t free_hint_=0;   /* no free mappings_ slot below it */
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
@@ -202,8 +203,8 @@ class NativeAdrenoVm final {
     size_t orderAt(unsigned upper,uint64_t iova) const;
     void insert(Mapping *);
     bool erase(Mapping *);
-    IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive) const;
-    bool exclusivePages(const NativeAdrenoMemory *,unsigned cls) const;
+    IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive,bool owns_any) const;
+    bool exclusivePages(const NativeAdrenoMemory *,unsigned cls,bool owns_any) const;
 public:
     NativeAdrenoVm()=default;
     ~NativeAdrenoVm()=default;
@@ -256,12 +257,22 @@ public:
     };
     enum class AcquireCollect : uint8_t { DoneInline, Collected, Overflow, Error };
     bool needsAcquireWork(const NativeAdrenoSubmitManifest &manifest);
+    bool needsAcquireWorkScoped(const uint64_t *write_handles,size_t write_count);
     AcquireCollect collectAcquireScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws,
+        AcquireItem *out,size_t capacity,size_t *count);
+    AcquireCollect collectAcquireScoped(const uint64_t *write_handles,size_t write_count,
         AcquireItem *out,size_t capacity,size_t *count);
     AcquireCollect collectAcquireFallback(uint64_t vm_next,AcquireItem *out,size_t capacity,size_t *count);
     IOReturn finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write_dec,IOReturn item_status);
     void unpinAcquireItem(uint64_t vm_handle);
     bool hasPinnedConflict(const NativeAdrenoSubmitManifest *manifest,const uint64_t *ib_handles,size_t ib_count,bool cross_vm_retiring=false) const;
+    /* Inline Method 5 scoped import maintenance (NativeAdrenoSubmitScopedImports): maintains non-imported
+     * WorkSubmit mappings as publishMapped(), publishes only imported mappings in import_handles[0..import_count-1],
+     * records GPU-written imports in gpu_write_handles[0..gpu_write_count-1], and invalidates only WorkComplete
+     * imported mappings in write_handles[0..write_count-1] (falling back to full maintenance under gpu-maint-all=1). */
+    IOReturn publishMappedScoped(const uint64_t *import_handles,size_t import_count,
+                                 const uint64_t *gpu_write_handles=nullptr,size_t gpu_write_count=0);
+    IOReturn acquireImportedScoped(const uint64_t *write_handles,size_t write_count);
     /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
                          int32_t owner_pid,bool is_ws);

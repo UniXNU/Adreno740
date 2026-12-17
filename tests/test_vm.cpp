@@ -8,7 +8,7 @@
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 #define BYTES 0x40000
 #define CB 0x22000
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
@@ -285,6 +285,49 @@ int main()
         CHECK(fixture.live.empty() && fixture.metadata.empty());
     }
     std::printf("PASS: R9 phys_index_ findPage + O(pages) mixed RO/RW import preflight and kSlotUnknown fallback\n");
+    /* Mixed RO (wb=1,sh=3) & RW (wb=0,sh=2) imports: phys_index_ O(P) fast-path allows disjoint pages and still rejects
+     * cross-class physical aliases (including multi-owner same-class fallback and driver-owned page overlap). */
+    {
+        Fixture s;CHECK(exposed(s,128,128)==kIOReturnSuccess);
+        void *const task=reinterpret_cast<void *>(0x55);
+        NativeAdrenoMemory roA,roB,roDup,rwDisjoint,rwConflict,rwMultiConflict,ownedBo,impOnOwned;
+        fixture.mode=Scattered;
+        CHECK(!roA.importTask(task,0x10000000,32768,40,32768));
+        const uint64_t roAPa=roA.spans()[0].physical;
+        CHECK(!roB.importTask(task,0x11000000,32768,40,32768));
+        /* Duplicate RO mapping sharing roA's physical pages (cnt -> 2). */
+        fixture.next_physical=roAPa;
+        CHECK(!roDup.importTask(task,0x12000000,4096,40,4096));
+        /* Conflicting RW import overlapping roB's unique page (cnt == 1 fast-path reject). */
+        fixture.next_physical=roB.spans()[0].physical;
+        CHECK(!rwConflict.importTask(task,0x13000000,4096,40,4096));
+        /* Conflicting RW import overlapping roA+roDup multi-owner page (cnt == 2 exact-fallback reject). */
+        fixture.next_physical=roAPa;
+        CHECK(!rwMultiConflict.importTask(task,0x14000000,4096,40,4096));
+        /* Disjoint RW import (phys_index_ fast-path accept). */
+        fixture.next_physical=0x20000000;
+        CHECK(!rwDisjoint.importTask(task,0x15000000,16384,40,16384));
+        /* Driver-owned BO + conflicting import over its page (ownsAnyPage == true exact reject). */
+        fixture.mode=Contiguous;
+        CHECK(!ownedBo.allocate(4096,40,false,4096));
+        fixture.next_physical=ownedBo.spans()[0].physical;
+        CHECK(!impOnOwned.importTask(task,0x16000000,4096,40,4096));
+        uint64_t hRoA=0,hRoB=0,hRoDup=0,hRwD=0,hBad=0,hOwn=0;
+        CHECK(!s.vm.map(&roA,0,0x800000,1,1,3,&hRoA));
+        CHECK(!s.vm.map(&roB,0,0x810000,1,1,3,&hRoB));
+        CHECK(!s.vm.map(&roDup,0,0x820000,1,1,3,&hRoDup));
+        CHECK(!s.vm.map(&rwDisjoint,0,0x830000,3,0,2,&hRwD));
+        CHECK(s.vm.map(&rwConflict,0,0x840000,3,0,2,&hBad)==kIOReturnBadArgument && !hBad);
+        CHECK(s.vm.map(&rwMultiConflict,0,0x840000,3,0,2,&hBad)==kIOReturnBadArgument && !hBad);
+        CHECK(!s.vm.map(&ownedBo,0,0x850000,3,0,2,&hOwn));
+        CHECK(s.vm.map(&impOnOwned,0,0x860000,1,1,3,&hBad)==kIOReturnBadArgument && !hBad);
+        CHECK(!s.vm.unmap(hOwn)&&!s.vm.unmap(hRwD)&&!s.vm.unmap(hRoDup)&&!s.vm.unmap(hRoB)&&!s.vm.unmap(hRoA));
+        CHECK(!impOnOwned.release()&&!ownedBo.release()&&!rwDisjoint.release()&&!rwMultiConflict.release()&&
+              !rwConflict.release()&&!roDup.release()&&!roB.release()&&!roA.release());
+        CHECK(!s.vm.detach()&&!s.tables.release());
+        CHECK(fixture.live.empty()&&fixture.metadata.empty()&&fixture.imports_live==0);
+    }
+    std::printf("PASS: mixed RO/RW import phys_index_ fast-path + exact multi-owner & owned-page alias refusals\n");
     /* A 48-bit aperture (msm's per-process window up to BIT(ias)): only the tables a mapping needs exist, maps far apart take their
      * own tables, an unmap keeps them (io-pgtable frees no table on a page unmap) and release() gives every page back. */
     {
