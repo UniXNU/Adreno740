@@ -26,10 +26,11 @@ __attribute__((weak)) uint64_t native_adreno_scanout_writer(const NativeAdrenoMe
 #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
 extern "C" volatile uint32_t native_adreno_trace_stage;
 /* 0 keeps user BOs cacheable and maintained before every submission (int-070..097); the board sets it from the gpu-wc boot argument. */
-/* gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
- * write-combine: no write-combined audit and no cache maintenance per submission. Effective only once the board proved IO coherence. */
+/* gpu-owned-coherent=1 (default): the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping)
+ * instead of write-combine: no write-combined audit and no cache maintenance per submission. Fail-closed until the board proves IO coherence
+ * (native_adreno_io_coherent != 0); boards or boot-args may still opt out by setting native_adreno_owned_coherent = 0. */
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
-extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0,native_adreno_import_rw_coherent=~0u;extern volatile uint32_t native_adreno_io_coherent;}
+extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=1,native_adreno_import_rw_coherent=~0u;extern volatile uint32_t native_adreno_io_coherent;}
 bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
 bool NativeAdrenoUserClient::importRwCoherentEnabled()
 {

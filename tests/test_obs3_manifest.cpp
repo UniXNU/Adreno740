@@ -9,6 +9,7 @@
 #include <vector>
 
 extern "C" volatile uint32_t native_adreno_io_coherent;
+extern "C" volatile uint32_t native_adreno_owned_coherent;
 extern "C" volatile uint32_t native_adreno_coherent_skips[4];
 extern "C" volatile uint32_t native_adreno_maint_all;
 extern "C" volatile uint32_t native_adreno_maint_scoped;
@@ -387,6 +388,9 @@ int main()
      *    RW clean-invalidate, unmatched skip, alias closure, owned BO never skipped,
      *    incomplete fallback, gpu-maint-all=1 hard override). */
     {
+        /* Block 9 exercises WC-distrusted owned ib3 (non-coherent owned BO mode). */
+        const uint32_t saved_owned_9 = native_adreno_owned_coherent;
+        native_adreno_owned_coherent = 0;
         resetObs3Stats();
         native_adreno_maint_all = 0;
         /* Verify default (no gpu-maint-scoped boot-arg -> 1 after #678/#681 KEEP). */
@@ -561,6 +565,7 @@ int main()
         for (const auto &ev : gPhysLog) early_comp_bytes += ev.bytes;
         CHECK(early_comp_bytes == 12288);
         native_adreno_maint_scoped = 0;
+        native_adreno_owned_coherent = saved_owned_9;
 
         for (uint64_t h : {ib3.handle, sA, sC, sD, sE}) {
             NativeAdrenoAbiBoFree fr{h};

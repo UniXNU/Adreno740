@@ -322,10 +322,12 @@ int main()
         CHECK(fixture.imports_live==before && p.client.liveObjects()==0);
         CHECK(p.client.close()==kIOReturnSuccess);
     }
-    /* With IO coherence proved, an import the GPU only reads maps write-back inner-shareable whatever the client asked (a GPU-written one
-     * stays non-coherent: int-288..291), and neither its map, its submission, its completion nor its free maintains its pages; the GPU's
-     * own BOs keep the attributes asked for. */
+    /* With IO coherence proved and owned-coherent explicitly opted out (0), an import the GPU only reads maps write-back
+     * inner-shareable whatever the client asked (a GPU-written one stays non-coherent: int-288..291), and neither its map,
+     * its submission, its completion nor its free maintains its pages; the GPU's own BOs keep the attributes asked for. */
     {
+        const uint32_t saved_owned = native_adreno_owned_coherent;
+        native_adreno_owned_coherent = 0;
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         native_adreno_io_coherent=1;
         const uint32_t skips[4]={native_adreno_coherent_skips[0],native_adreno_coherent_skips[1],native_adreno_coherent_skips[2],
@@ -341,7 +343,7 @@ int main()
         CHECK(p.client.allocBo(&ib_alloc,&ib)==kIOReturnSuccess);
         NativeAdrenoAbiBoMap ib_map{ib.handle,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply ib_mapped{};
         CHECK(p.client.mapBo(&ib_map,&ib_mapped)==kIOReturnSuccess);
-        CHECK(native_adreno_coherent_skips[0]==skips[0]+1);   /* the GPU's own BO is not coherent */
+        CHECK(native_adreno_coherent_skips[0]==skips[0]+1);   /* the GPU's own BO is not coherent when opted out */
         NativeAdrenoAbiSubmit submit{};submit.buffer_count=1;submit.buffers[0]={ib.handle,0x800000,256};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess);
@@ -354,6 +356,7 @@ int main()
         NativeAdrenoAbiBoFree released{imported.handle};CHECK(p.client.freeBo(&released)==kIOReturnSuccess);
         CHECK(fixture.physical_bytes==bytes && native_adreno_coherent_skips[1]==skips[1]+1 && p.client.liveObjects()==0);
         native_adreno_io_coherent=0;
+        native_adreno_owned_coherent=saved_owned;
         CHECK(p.client.close()==kIOReturnSuccess);
     }
     /* The external-method entry enforces exact record sizes and copies only
@@ -723,7 +726,12 @@ int main()
         const uint32_t saved_io = native_adreno_io_coherent;
         const uint32_t saved_owned = native_adreno_owned_coherent;
         const uint32_t saved_imp = native_adreno_import_rw_coherent;
+        /* Verify driver default: owned-coherent is enabled by default, yet fail-closed until io_coherent is proven. */
+        CHECK(saved_owned == 1u);
+        native_adreno_io_coherent = 0;
+        CHECK(!NativeAdrenoUserClient::ownedCoherent());
         native_adreno_io_coherent = 1;
+        CHECK(NativeAdrenoUserClient::ownedCoherent());
         native_adreno_owned_coherent = 1;
         native_adreno_import_rw_coherent = 1;
         test_import_uncached_override = false;
