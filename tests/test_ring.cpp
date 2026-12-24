@@ -87,23 +87,25 @@ int main()
         uint32_t end=0;
         peer.log_order=true;
         CHECK(r.submitFramed(words,4,&end)==kIOReturnSuccess && end==1 && r.outstanding()==1);
-        CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==46);
-        /* a7xx_submit() framing: BR sync, the BR-only GPU cache flush/invalidate (CACHE_FLUSH7, CACHE_INVALIDATE7, a one-word
-         * CP_WAIT_FOR_IDLE), both threads and IFPC off around the user words, then the fence epilogue. */
+        CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==48);
+        /* a7xx_submit() framing: both threads + IFPC off FIRST (before context reset/SMMU/flush), then BR sync,
+         * BR-only GPU cache flush/invalidate (CACHE_FLUSH7, CACHE_INVALIDATE7, CP_WAIT_FOR_IDLE), both threads for
+         * the user words, then the fence epilogue. */
         auto op=[](uint32_t header) {return (header>>28)==7u?(header>>16)&0x7fu:0xffu;};
-        CHECK(op(ring[0])==0x17 && ring[1]==0x80000001u);
-        CHECK(op(ring[2])==0x46 && ring[3]==0x32 && op(ring[4])==0x46 && ring[5]==0x33 && op(ring[6])==0x26 && (ring[6]&0x3fffu)==0);
-        CHECK(op(ring[7])==0x17 && ring[8]==3 && op(ring[9])==0x65 && ring[10]==0x101);
-        for(unsigned i=0;i<4;++i)CHECK(ring[11+i]==words[i]);
-        CHECK((ring[15]>>8&0x3ffffu)==0x885 && (ring[15]&0x3fu)==1 && ring[16]==1);
-        CHECK(op(ring[17])==0x17 && ring[18]==1 && op(ring[19])==0x46 && ring[20]==0x18 && op(ring[21])==0x46 && ring[22]==0x19);
-        CHECK(op(ring[23])==0x17 && ring[24]==2);
-        CHECK(op(ring[25])==0x46 && ring[26]==(0x31u|(1u<<27)) && ring[27]==0x10800c && ring[28]==0 && ring[29]==1);   /* BV timestamp */
-        CHECK(op(ring[30])==0x17 && ring[31]==1);
-        CHECK(op(ring[32])==0x14 && ring[33]==0 && ring[34]==0x10800c && ring[35]==0 && ring[36]==1);   /* BR waits for BV */
-        CHECK(op(ring[37])==0x46 && ring[38]==(0x31u|(1u<<27)|(1u<<31)));
-        CHECK(ring[39]==0x108004 && ring[40]==0 && ring[41]==1);   /* msm_rbmemptrs.fence, where wait() reads */
-        CHECK(op(ring[42])==0x17 && ring[43]==3 && op(ring[44])==0x65 && ring[45]==0x100);
+        CHECK(op(ring[0])==0x17 && ring[1]==3 && op(ring[2])==0x65 && ring[3]==0x101);
+        CHECK(op(ring[4])==0x17 && ring[5]==0x80000001u);
+        CHECK(op(ring[6])==0x46 && ring[7]==0x32 && op(ring[8])==0x46 && ring[9]==0x33 && op(ring[10])==0x26 && (ring[10]&0x3fffu)==0);
+        CHECK(op(ring[11])==0x17 && ring[12]==3);
+        for(unsigned i=0;i<4;++i)CHECK(ring[13+i]==words[i]);
+        CHECK((ring[17]>>8&0x3ffffu)==0x885 && (ring[17]&0x3fu)==1 && ring[18]==1);
+        CHECK(op(ring[19])==0x17 && ring[20]==1 && op(ring[21])==0x46 && ring[22]==0x18 && op(ring[23])==0x46 && ring[24]==0x19);
+        CHECK(op(ring[25])==0x17 && ring[26]==2);
+        CHECK(op(ring[27])==0x46 && ring[28]==(0x31u|(1u<<27)) && ring[29]==0x10800c && ring[30]==0 && ring[31]==1);   /* BV timestamp */
+        CHECK(op(ring[32])==0x17 && ring[33]==1);
+        CHECK(op(ring[34])==0x14 && ring[35]==0 && ring[36]==0x10800c && ring[37]==0 && ring[38]==1);   /* BR waits for BV */
+        CHECK(op(ring[39])==0x46 && ring[40]==(0x31u|(1u<<27)|(1u<<31)));
+        CHECK(ring[41]==0x108004 && ring[42]==0 && ring[43]==1);   /* msm_rbmemptrs.fence, where wait() reads */
+        CHECK(op(ring[44])==0x17 && ring[45]==3 && op(ring[46])==0x65 && ring[47]==0x100);
         CHECK(peer.publish==1);
         /* Cache publication precedes the barrier, which precedes WPTR. */
         CHECK(peer.order.size()==3 && !std::strcmp(peer.order[0],"publish") &&
@@ -124,13 +126,14 @@ int main()
         const uint32_t words[4]={0x11111111,0x22222222,0x33333333,0x44444444};
         uint32_t end=0;
         CHECK(r.submitFramed(words,4,&end)==kIOReturnSuccess && end==1);
-        CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==46+8);
+        CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==48+8);
         auto op=[](uint32_t header) {return (header>>28)==7u?(header>>16)&0x7fu:0xffu;};
-        CHECK(op(ring[6])==0x26 && op(ring[7])==0x3e && ring[8]==(0x980u|(2u<<18)|(1u<<30)) && ring[9]==0x108000u+512+16 && ring[10]==0);
-        CHECK(op(ring[11])==0x17 && ring[12]==3 && op(ring[13])==0x65 && ring[14]==0x101);
-        for(unsigned i=0;i<4;++i)CHECK(ring[15+i]==words[i]);
-        CHECK(op(ring[21])==0x17 && ring[22]==1 && op(ring[23])==0x3e && ring[24]==(0x980u|(2u<<18)|(1u<<30)) && ring[25]==0x108000u+512+16+8 && ring[26]==0);
-        CHECK(op(ring[27])==0x46 && ring[28]==0x18);
+        CHECK(op(ring[0])==0x17 && ring[1]==3 && op(ring[2])==0x65 && ring[3]==0x101);
+        CHECK(op(ring[10])==0x26 && op(ring[11])==0x3e && ring[12]==(0x980u|(2u<<18)|(1u<<30)) && ring[13]==0x108000u+512+16 && ring[14]==0);
+        CHECK(op(ring[15])==0x17 && ring[16]==3);
+        for(unsigned i=0;i<4;++i)CHECK(ring[17+i]==words[i]);
+        CHECK(op(ring[23])==0x17 && ring[24]==1 && op(ring[25])==0x3e && ring[26]==(0x980u|(2u<<18)|(1u<<30)) && ring[27]==0x108000u+512+16+8 && ring[28]==0);
+        CHECK(op(ring[29])==0x46 && ring[30]==0x18);
         uint64_t start=0,stop=0;
         fence[132]=1000;fence[133]=0;fence[134]=1700;fence[135]=0;
         CHECK(r.timeline(1,&start,&stop)==31 && start==1000 && stop==1700);
@@ -146,20 +149,21 @@ int main()
         uint32_t end=0;
         r.requestContextReset();
         CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && end==1);
-        CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==11+26+1+31);
+        CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==13+26+1+31);
         auto op=[](uint32_t header) {return (header>>28)==7u?(header>>16)&0x7fu:0xffu;};
-        CHECK(op(ring[0])==0x17 && ring[1]==0x80000001u);
-        CHECK(op(ring[2])==0x14 && ring[3]==0 && ring[4]==0x108004 && ring[5]==0 && ring[6]==0);   /* wait for the last fence */
-        CHECK(op(ring[7])==0x17 && ring[8]==0x80000003u && op(ring[9])==0x1f && ring[10]==0xf);
-        CHECK(op(ring[11])==0x17 && ring[12]==0x80000003u && op(ring[13])==0x46 && ring[14]==0x26);
-        CHECK(op(ring[15])==0x17 && ring[16]==0x80000001u && (ring[17]>>8&0x3ffffu)==0x50e && ring[18]==1);
-        CHECK(op(ring[19])==0x46 && ring[20]==0x31);
-        CHECK(op(ring[21])==0x3c && ring[22]==3 && ring[23]==0x50f && ring[24]==0 && ring[25]==1 && ring[26]==1 && ring[27]==0);
-        CHECK(op(ring[28])==0x46 && ring[29]==0x32 && op(ring[30])==0x46 && ring[31]==0x33 && op(ring[32])==0x26);
-        CHECK(op(ring[33])==0x17 && ring[34]==3 && op(ring[35])==0x65 && ring[36]==0x101 && ring[37]==words[0]);
+        CHECK(op(ring[0])==0x17 && ring[1]==3 && op(ring[2])==0x65 && ring[3]==0x101);
+        CHECK(op(ring[4])==0x17 && ring[5]==0x80000001u);
+        CHECK(op(ring[6])==0x14 && ring[7]==0 && ring[8]==0x108004 && ring[9]==0 && ring[10]==0);   /* wait for the last fence */
+        CHECK(op(ring[11])==0x17 && ring[12]==0x80000003u && op(ring[13])==0x1f && ring[14]==0xf);
+        CHECK(op(ring[15])==0x17 && ring[16]==0x80000003u && op(ring[17])==0x46 && ring[18]==0x26);
+        CHECK(op(ring[19])==0x17 && ring[20]==0x80000001u && (ring[21]>>8&0x3ffffu)==0x50e && ring[22]==1);
+        CHECK(op(ring[23])==0x46 && ring[24]==0x31);
+        CHECK(op(ring[25])==0x3c && ring[26]==3 && ring[27]==0x50f && ring[28]==0 && ring[29]==1 && ring[30]==1 && ring[31]==0);
+        CHECK(op(ring[32])==0x46 && ring[33]==0x32 && op(ring[34])==0x46 && ring[35]==0x33 && op(ring[36])==0x26);
+        CHECK(op(ring[37])==0x17 && ring[38]==3 && ring[39]==words[0]);
         fence[1]=1;
         CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && end==2);
-        CHECK(peer.writes.back().second==69+11+1+31 && op(ring[69+2])==0x46 && op(ring[69+7])==0x17 && ring[69+8]==3);
+        CHECK(peer.writes.back().second==71+13+1+31 && op(ring[71+0])==0x17 && ring[71+3]==0x101 && op(ring[71+6])==0x46 && op(ring[71+11])==0x17 && ring[71+12]==3);
     }
     /* A change of submitting client is a context switch: the next framed prologue carries the context entry, the same client's
      * next one does not. */
@@ -168,11 +172,11 @@ int main()
         const uint32_t words[1]={0x11111111};
         uint32_t end=0;
         r.useContext(1);
-        CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && peer.writes.back().second==11+26+1+31);
+        CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && peer.writes.back().second==13+26+1+31);
         fence[1]=1;r.useContext(1);
-        CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && peer.writes.back().second==69+11+1+31);
+        CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && peer.writes.back().second==71+13+1+31);
         fence[1]=2;r.useContext(2);
-        CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && peer.writes.back().second==112+11+26+1+31);
+        CHECK(r.submitFramed(words,1,&end)==kIOReturnSuccess && peer.writes.back().second==116+13+26+1+31);
     }
     /* WPTR is a fenced write: a dropped write is given again until the GMU reports it landed. */
     {
@@ -200,16 +204,16 @@ int main()
     }
     {
         reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);
-        uint32_t words[sizeof(ring)/4-53];
+        uint32_t words[sizeof(ring)/4-57];
         for(auto &w:words)w=0x5a5a5a5a;
         uint32_t end=0;
         CHECK(r.submitFramed(words,sizeof(words)/sizeof(words[0]),&end)==kIOReturnSuccess);
         /* Consume the whole submission, then a second one wraps past the end. */
-        CHECK(end==1 && peer.writes.back().second==8181);
-        peer.regs[0x0806]=8181;
+        CHECK(end==1 && peer.writes.back().second==8179);
+        peer.regs[0x0806]=8179;
         CHECK(r.submitFramed(words,4,&end)==kIOReturnSuccess);
         CHECK(peer.writes.back().first==0x0807 && peer.writes.back().second==35);
-        CHECK(ring[8181]>=0x70000000u && ring[8191]==0x101);
+        CHECK(ring[8179]>=0x70000000u && ring[8182]==0x101 && ring[8191]==3);
         CHECK(ring[0]==words[0] && ring[1]==words[1] && ring[2]==words[2] && ring[3]==words[3]);
         CHECK((ring[4]>>8&0x3ffffu)==0x885 && ring[5]==2);
         CHECK(ring[28]==0x108004 && ring[30]==2 && ring[34]==0x100);
