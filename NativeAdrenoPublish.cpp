@@ -1890,13 +1890,18 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         }
     }
     native_adreno_metal_diag.attach_status=attach_state;
-    const uint32_t macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
-    uint32_t resolver=0xfeedfeed;
-    if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
-        io_filter_policy_t policy=0;
-        const IOReturn resolved=gIOUCFilterCallbacks->io_filter_resolver(owningTask,connection,type,&policy);
-        resolver=uint32_t(resolved);
-        if(resolved==kIOReturnSuccess && policy && gIOUCFilterCallbacks->io_filter_release)gIOUCFilterCallbacks->io_filter_release(policy);
+    const bool providerGrants=(provider && provider->getProperty("NativeSandboxGrantProcess")!=nullptr);
+    uint32_t macf=0;
+    uint32_t resolver=uint32_t(kIOReturnSuccess);
+    if(!providerGrants) {
+        macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
+        resolver=0xfeedfeed;
+        if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
+            io_filter_policy_t policy=0;
+            const IOReturn resolved=gIOUCFilterCallbacks->io_filter_resolver(owningTask,connection,type,&policy);
+            resolver=uint32_t(resolved);
+            if(resolved==kIOReturnSuccess && policy && gIOUCFilterCallbacks->io_filter_release)gIOUCFilterCallbacks->io_filter_release(policy);
+        }
     }
     native_adreno_metal_diag.chk_type=type;
     native_adreno_metal_diag.chk_macf=macf;
@@ -1913,7 +1918,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         return kIOReturnSuccess;
     }
     if(owningTask!=kernel_task && (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2)) {
-        if(macf || resolver!=uint32_t(kIOReturnSuccess)) {
+        if(providerGrants || macf || resolver!=uint32_t(kIOReturnSuccess)) {
             connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
             native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
         }
@@ -1937,7 +1942,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     const bool kernel=owningTask==kernel_task;
     char opener[20]={};
     proc_selfname(opener,sizeof opener);
-    if(!kernel && (macf || resolver!=uint32_t(kIOReturnSuccess))) {
+    if(!kernel && (providerGrants || macf || resolver!=uint32_t(kIOReturnSuccess))) {
         connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
         native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
     }
