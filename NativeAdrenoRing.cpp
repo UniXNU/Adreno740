@@ -41,7 +41,7 @@ enum : uint32_t {
     RingCacheFlush7 = 0x32,
     RingCacheInvalidate7 = 0x33,
     RingWaitForIdle = 0x26,
-    RingPrologueWords = 11,
+    RingPrologueWords = 13,
     /* a6xx_set_pagetable()'s A7XX context entry: CP_RESET_CONTEXT_STATE (0x1f; CLEAR_ON_CHIP_TS, CLEAR_RESOURCE_TABLE,
      * CLEAR_BV_BR_COUNTER, RESET_GLOBAL_LOCAL_TS = bits 0..3) between thread syncs, LRZ_FLUSH_INVALIDATE (0x26), the
      * RBBM_PERFCTR_SRAM_INIT_CMD (0x050e) write and CACHE_INVALIDATE (0x31), after a CP_WAIT_TIMESTAMP on the last fence, then the
@@ -210,7 +210,11 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
     if(table && !reset)return poison();
     const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);
-    size_t n=packet(words,0,RingThreadControl,&br,1);
+    /* Disable IFPC BEFORE context reset / SMMU table switch / WFI (matching Linux a7xx_submit)
+     * so GMU cannot collapse GX mid-prologue and desynchronize CP/SMMU state. */
+    size_t n=packet(words,0,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingSetMarker,&marker,1);
+    if(n)n=packet(words,n,RingThreadControl,&br,1);
     if(reset) {
         const uint64_t at4=fence_iova_+4;
         const uint32_t wait[4]={0,(uint32_t)at4,(uint32_t)(at4>>32),seqno_},all=RingResetAll,lrz=RingLrzFlushInvalidate,
@@ -250,7 +254,6 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(n)n=packet(words,n,RingSetAmble,amble,3);
     }
     if(n)n=packet(words,n,RingThreadControl,&both,1);
-    if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n!=count)return poison();
     for(uint32_t i=0;i<count;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+count)&mask;return kIOReturnSuccess;
