@@ -17,21 +17,40 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoC
 {CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);calls.push_back({mapping,bytes,(unsigned)op});return kIOReturnSuccess;}
 #define SMMU_BYTES 0x40000
 alignas(8) static uint32_t mmio[SMMU_BYTES/4];
+struct SmmuOobSpy {
+    int depth=0;
+    unsigned acquires=0,releases=0,cb0_accesses=0;
+    bool enforce=false,fail_acquire=false;
+};
+static SmmuOobSpy oob_spy;
+static bool smmuOobAcquire(void *ck)
+{
+    auto &s=*static_cast<SmmuOobSpy *>(ck);
+    if(s.fail_acquire)return false;
+    ++s.depth;++s.acquires;return true;
+}
+static void smmuOobRelease(void *ck)
+{
+    auto &s=*static_cast<SmmuOobSpy *>(ck);
+    CHECK(s.depth>0);
+    --s.depth;++s.releases;
+}
 static void reset()
 {
     std::memset(mmio,0,sizeof(mmio));
     mmio[0]=0x002f0406;mmio[0x20/4]=0x4c017e18;mmio[0x24/4]=0x40000016;mmio[0x28/4]=0x1433;
     for(unsigned i=0;i<24;++i)mmio[(0xc00+4*i)/4]=0x20000;   /* every S2CR FAULT, every SMR invalid */
 }
-static int read32(void *,size_t at,uint32_t *v){CHECK(at%4==0 && at<=SMMU_BYTES-4);*v=mmio[at/4];return 0;}
-static int read64(void *,size_t at,uint64_t *v){CHECK(at%8==0 && at<=SMMU_BYTES-8);std::memcpy(v,mmio+at/4,8);return 0;}
+static int read32(void *,size_t at,uint32_t *v){CHECK(at%4==0 && at<=SMMU_BYTES-4);if(oob_spy.enforce){CHECK(oob_spy.depth>0);++oob_spy.cb0_accesses;}*v=mmio[at/4];return 0;}
+static int read64(void *,size_t at,uint64_t *v){CHECK(at%8==0 && at<=SMMU_BYTES-8);if(oob_spy.enforce){CHECK(oob_spy.depth>0);++oob_spy.cb0_accesses;}std::memcpy(v,mmio+at/4,8);return 0;}
 static int write32(void *,size_t at,uint32_t v)
 {
     CHECK(at%4==0 && at<=SMMU_BYTES-4);
+    if(oob_spy.enforce){CHECK(oob_spy.depth>0);++oob_spy.cb0_accesses;}
     if((at&0xfff)==0x58 && at>=0x20000) {mmio[at/4]&=~v;return 0;}   /* context FSR is write-one-to-clear */
     mmio[at/4]=v;return 0;
 }
-static int write64(void *,size_t at,uint64_t v){CHECK(at%8==0 && at<=SMMU_BYTES-8);std::memcpy(mmio+at/4,&v,8);return 0;}
+static int write64(void *,size_t at,uint64_t v){CHECK(at%8==0 && at<=SMMU_BYTES-8);if(oob_spy.enforce){CHECK(oob_spy.depth>0);++oob_spy.cb0_accesses;}std::memcpy(mmio+at/4,&v,8);return 0;}
 static int barrier(void *){return 0;}
 /* How many of the calls from `first` on were made on one of the context's buffers, and with which operation. */
 static unsigned onBuffers(const NativeAdrenoGpuContext &context,size_t first,unsigned op)
@@ -92,8 +111,68 @@ int main()
     mark=calls.size();
     CHECK(context.destroyVm(space)==kIOReturnSuccess && onBuffers(context,mark,NativeAdrenoInvalidate)==GpuBufferCount-1);
     native_adreno_maint_all=0;
+    /* Optional OOB hooks guard CB0 TTBR0, TLBSYNC, fault registers, createVm, destroyVm, and VM unmap/invalidateTlb. */
+    {
+        oob_spy=SmmuOobSpy{};
+        oob_spy.enforce=true;
+        context.setOobHooks(smmuOobAcquire,smmuOobRelease,&oob_spy);
+
+        NativeAdrenoProcessVm *pvm=nullptr;
+        CHECK(context.createVm(&pvm)==kIOReturnSuccess && pvm && pvm->vm());
+        CHECK(oob_spy.depth==0 && oob_spy.acquires==oob_spy.releases && oob_spy.acquires>0 && oob_spy.cb0_accesses>0);
+
+        const uint64_t want_ttbr0=pvm->vm()->ttbr0();
+        uint64_t read_ttbr0=0;
+        const unsigned acq0=oob_spy.acquires;
+        CHECK(context.writeTtbr0(want_ttbr0)==kIOReturnSuccess);
+        CHECK(context.readTtbr0(&read_ttbr0)==kIOReturnSuccess && read_ttbr0==want_ttbr0);
+        CHECK(oob_spy.depth==0 && oob_spy.acquires==oob_spy.releases && oob_spy.acquires==acq0+2);
+
+        /* VM map/unmap/invalidateTlb/invalidateAsid/faultState on both kernel VM and process VM run under OOB. */
+        NativeAdrenoMemory extra;
+        CHECK(extra.allocate(4096,40,true,4096)==kIOReturnSuccess);
+        uint64_t h=0;
+        CHECK(pvm->vm()->map(&extra,0,GpuClientVaStart,3u,0,2,&h)==kIOReturnSuccess);
+        CHECK(pvm->vm()->unmap(h)==kIOReturnSuccess);
+        CHECK(pvm->vm()->invalidateAsid()==kIOReturnSuccess);
+        CHECK(context.vm()->invalidateTlb()==kIOReturnSuccess);
+        uint32_t obs[8]{},kit_st=0,flt[4]{};
+        CHECK(context.observeContext(&kit_st,obs)==kIOReturnSuccess);
+        CHECK(context.endFault(flt)==kIOReturnSuccess);
+        CHECK(pvm->vm()->faultState(flt)==kIOReturnSuccess);
+        CHECK(oob_spy.depth==0 && oob_spy.acquires==oob_spy.releases);
+
+        /* Fail-closed: when oobAcquire returns false, ZERO CB0 MMIO accesses occur and kIOReturnIOError is returned! */
+        oob_spy.fail_acquire=true;
+        const unsigned acc_before=oob_spy.cb0_accesses;
+        CHECK(context.writeTtbr0(context.vm()->ttbr0())==kIOReturnIOError);
+        CHECK(context.readTtbr0(&read_ttbr0)==kIOReturnIOError);
+        CHECK(context.observeContext(&kit_st,obs)==kIOReturnIOError);
+        CHECK(context.endFault(flt)==kIOReturnIOError);
+        CHECK(context.vm()->invalidateTlb()==kIOReturnIOError);
+        CHECK(pvm->vm()->invalidateAsid()==kIOReturnIOError);
+        CHECK(pvm->vm()->faultState(flt)==kIOReturnIOError);
+        CHECK(context.destroyVm(pvm)==kIOReturnIOError);
+        NativeAdrenoProcessVm *pvm2=nullptr;
+        CHECK(context.createVm(&pvm2)==kIOReturnIOError && !pvm2);
+        CHECK(oob_spy.cb0_accesses==acc_before && oob_spy.depth==0 && oob_spy.acquires==oob_spy.releases);
+        oob_spy.fail_acquire=false;
+
+        /* Switch TTBR0 back and destroyVm cleanly under OOB. */
+        CHECK(context.writeTtbr0(context.vm()->ttbr0())==kIOReturnSuccess);
+        CHECK(context.destroyVm(pvm)==kIOReturnSuccess && context.liveVms()==0);
+        CHECK(extra.release()==kIOReturnSuccess);
+        CHECK(oob_spy.depth==0 && oob_spy.acquires==oob_spy.releases);
+
+        /* Board C export setter compiles and handles null/non-null cleanly. */
+        NativeAdrenoGpuContextSetOobHooks(smmuOobAcquire,smmuOobRelease,&oob_spy);
+        NativeAdrenoGpuContextSetOobHooks(nullptr,nullptr,nullptr);
+        oob_spy.enforce=false;
+        context.setOobHooks(nullptr,nullptr,nullptr);
+    }
     std::printf("PASS: GPU context bring-up declares its 11 buffers (8548 KiB) synchronized; a process address space maps, submits over "
-        "and unmaps them with no CPU cache maintenance; the probe cleans the page it stored into; gpu-maint-all restores the passes\n");
+        "and unmaps them with no CPU cache maintenance; the probe cleans the page it stored into; gpu-maint-all restores the passes; "
+        "optional OOB hooks guard all SMMU CB0 TTBR0/TLBSYNC/fault accesses and fail closed\n");
 }
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool){return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)

@@ -16,6 +16,7 @@ __attribute__((weak)) bool native_adreno_note_ubwc_surface(uint64_t, uint32_t, u
 __attribute__((weak)) bool native_adreno_note_ubwc_companion(uint64_t, void *, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
 __attribute__((weak)) void native_adreno_clear_ubwc_surface(uint64_t) {}
 __attribute__((weak)) void native_adreno_clear_ubwc_by_companion(void *) {}
+__attribute__((weak)) void native_adreno_clear_ubwc_by_anchor(uint64_t) {}
 __attribute__((weak)) uint64_t native_adreno_scanout_writer(const NativeAdrenoMemory &memory, uint64_t, uint64_t) {
     if (!memory.spanCount()) return 0;
     const uint64_t first = memory.spans()[0].physical;
@@ -1037,6 +1038,12 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+    if(request->bytes>=4u && memcmp(request->text,"UBW0",4)==0) {
+        if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
+           !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+        native_adreno_clear_ubwc_by_anchor(entry->memory.spans()[0].physical);
+        return kIOReturnSuccess;
+    }
     if(entry->imported &&
        ((request->bytes==28u && memcmp(request->text,"UBWC",4)==0) ||
         (request->bytes==20u && memcmp(request->text,"UBW4",4)==0) ||

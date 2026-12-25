@@ -178,7 +178,7 @@ private:
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
      * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
-    enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
+    enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptSeedTimeoutUs=2000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
         PreemptNudgeFirstUs=300,PreemptNudgeSecondUs=2000,PreemptNudgeMax=4};   /* switch watchdog 1 s; ring-1 aging default 20 ms */

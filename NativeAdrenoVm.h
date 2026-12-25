@@ -194,6 +194,9 @@ class NativeAdrenoVm final {
     ArmSmmu4KStatus observeCheap();
     static ArmSmmu4KStatus notOurFault(ArmSmmu4KStatus,uint32_t word);
     unsigned since_audit_=0;
+    bool (*oob_acquire_)(void *)=nullptr;
+    void (*oob_release_)(void *)=nullptr;
+    void *oob_cookie_=nullptr;
     IOReturn failAt(ArmSmmu4KStatus,unsigned line);
     Mapping *find(uint64_t);
     const Mapping *find(uint64_t) const;
@@ -333,6 +336,13 @@ public:
     bool unusable() const {return unusable_;}
     /* A process address space: its failure poisons only itself (its tables and BOs), never the streams the kernel table shares. */
     void keepStreamsOnFailure() {fault_streams_=false;}
+    /* Optional refcounted board OOB hooks (e.g. GMU_OOB_GPU_SET for IFPC) guarding SMMU CB0 MMIO/TLBSYNC accesses. */
+    void setOobHooks(bool (*acquire)(void *),void (*release)(void *),void *cookie=nullptr)
+    {
+        oob_acquire_=acquire && release?acquire:nullptr;
+        oob_release_=acquire && release?release:nullptr;
+        oob_cookie_=acquire && release?cookie:nullptr;
+    }
     /* The lower region's table root with this VM's ASID in bits 63:48: what the bank's TTBR0 holds while the GPU runs this VM. */
     uint64_t ttbr0() const {return regions_[0].state && context_?regions_[0].state->tables.root_physical|(uint64_t)context_->asid<<48:0;}
     unsigned asid() const {return context_?context_->asid:0;}

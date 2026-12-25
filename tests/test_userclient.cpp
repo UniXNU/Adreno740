@@ -211,8 +211,8 @@ int main()
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
         /* The client's first submission carries the 26-word context entry (ending in the SRAM-init wait) before the IB. */
-        CHECK(cp.regs[0x0807]==72 && (ringmem[37]>>16&0x7fu)==0x3f && (ringmem[9]>>16&0x7fu)==0x1f && (ringmem[21]>>16&0x7fu)==0x3c);
-        CHECK(ringmem[38]==0x800000 && ringmem[39]==0 && ringmem[40]==256);
+        CHECK(cp.regs[0x0807]==74 && (ringmem[39]>>16&0x7fu)==0x3f && (ringmem[13]>>16&0x7fu)==0x1f && (ringmem[25]>>16&0x7fu)==0x3c);
+        CHECK(ringmem[40]==0x800000 && ringmem[41]==0 && ringmem[42]==256);
         CHECK(p.execbuf.stats().references_held==1);
         NativeAdrenoAbiBoFree released{allocated.handle};
         CHECK(p.client.freeBo(&released)==kIOReturnBusy); /* job outstanding */
@@ -384,7 +384,7 @@ int main()
         submit.buffer_count=1;submit.buffers[0]={allocated.handle,0x800000,2048};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&submit,sizeof(submit),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
-        CHECK(reply.fence==1 && cp.regs[0x0807]==72);
+        CHECK(reply.fence==1 && cp.regs[0x0807]==74);
         NativeAdrenoAbiWaitFence wait{reply.fence,0};
         CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&wait,sizeof(wait),nullptr,0,&ringclock)==kIOReturnTimeout);
         fencemem[1]=1;
@@ -933,6 +933,22 @@ int main()
         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&legacy,sizeof(legacy)-1,&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument);
         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&full,sizeof(legacy)+1,&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument);
         CHECK(rejected.size()==2 && rejected[0][0]==NativeAdrenoSubmitTransport && rejected[1][0]==NativeAdrenoSubmitTransport);
+
+        /* Weak default "UBW0" anchor unpair (no DPU9 strong override in this TU): idempotent kIOReturnSuccess,
+         * preserves existing metadata, and rejects non-imported BOs. */
+        {
+            NativeAdrenoAbiMetadata setNorm{imp[0].handle,4,0,{}};
+            std::memcpy(setNorm.text,"KEEP",4);
+            CHECK(p.client.setMetadata(&setNorm)==kIOReturnSuccess);
+            NativeAdrenoAbiMetadata ubw0{imp[0].handle,4,0,{}};
+            std::memcpy(ubw0.text,"UBW0",4);
+            CHECK(p.client.setMetadata(&ubw0)==kIOReturnSuccess);
+            CHECK(p.client.setMetadata(&ubw0)==kIOReturnSuccess);
+            NativeAdrenoAbiMetadata got{},getReq{imp[0].handle,NativeAdrenoAbiMetadataBytes,0,{}};
+            CHECK(p.client.getMetadata(&getReq,&got)==kIOReturnSuccess && got.bytes==4 && std::memcmp(got.text,"KEEP",4)==0);
+            ubw0.handle=ib.handle;
+            CHECK(p.client.setMetadata(&ubw0)==kIOReturnBadArgument);
+        }
 
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
     }

@@ -100,6 +100,21 @@ struct PhaseClock {
         if(total>native_adreno_vm_phase_us[row][6])native_adreno_vm_phase_us[row][6]=total;
     }
 };
+struct VmOobScope {
+    void (*release)(void *)=nullptr;
+    void *cookie=nullptr;
+    bool ok=true;
+    VmOobScope(bool (*acq)(void *),void (*rel)(void *),void *ck,bool active=true)
+    {
+        if(active && acq && rel) {
+            if(acq(ck)) {release=rel;cookie=ck;}
+            else ok=false;
+        }
+    }
+    ~VmOobScope() {if(release)release(cookie);}
+    VmOobScope(const VmOobScope &)=delete;
+    VmOobScope &operator=(const VmOobScope &)=delete;
+};
 }
 /* The SMMU's global fault status set while the routes and the global configuration read as they should: the GPU's own access
  * faulted (a job's bad address), which the hang check ends and clears (NativeAdrenoGpuContext::endFault). It says nothing about
@@ -194,8 +209,13 @@ IOReturn NativeAdrenoVm::failAt(ArmSmmu4KStatus status,unsigned line)
     for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
     for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
     if(fault_streams_) {
-        ArmSmmu4KStreamResult routes;
-        result_.quarantine=ArmSmmu4KFaultStreams(&io_,streams_,&routes);
+        VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+        if(oob.ok) {
+            ArmSmmu4KStreamResult routes;
+            result_.quarantine=ArmSmmu4KFaultStreams(&io_,streams_,&routes);
+        } else {
+            result_.quarantine=ArmSmmu4KIoError;
+        }
     }
     return kIOReturnIOError;
 }
@@ -224,6 +244,12 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
             freeTables();regions_[0]={};regions_[1]={};return kIOReturnBadArgument;
         }
         regions_[i].arena->alias_scratch=alias_scratch_;regions_[i].arena->alias_scratch_entries=capacity_;
+    }
+    VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok) {
+        for(auto &r:regions_)if(r.arena) {r.arena->alias_scratch=nullptr;r.arena->alias_scratch_entries=0;}
+        freeTables();regions_[0]={};regions_[1]={};context_=nullptr;streams_=nullptr;
+        return kIOReturnIOError;
     }
     attached_=true;
     ArmSmmu4KStatus status=observe();if(status)return fail(status);
@@ -290,6 +316,8 @@ IOReturn NativeAdrenoVm::invalidateAsid()
     uint64_t offset=0;
     for(const auto &region:regions_)if(region.state && region.state->context_offset)offset=region.state->context_offset;
     if(!offset)return kIOReturnNotReady;
+    VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     ArmSmmu4KProgramResult r;
     const ArmSmmu4KStatus status=ArmSmmu4KSyncContextTlb(&io_,offset,context_->asid,0,budget_,&r);
     return status?fail(status):kIOReturnSuccess;
@@ -476,6 +504,11 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive,owns_any);if(checked)return checked;
     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
     clock.lap(0,5); /* Previously omitted preflight; map slot 5 was unused. */
+    const bool map_touches_smmu=(since_audit_+1u>=64u) ||
+        (!regions_[upper].state->detached &&
+         (regions_[upper].state->generation==0u || !regions_[upper].state->context_offset));
+    VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_,map_touches_smmu);
+    if(!oob.ok)return kIOReturnIOError;
     ArmSmmu4KStatus status=observeCheap();if(status)return fail(status);
     clock.lap(0,1);
     if(!index_.reserve(objects_+1))return kIOReturnNoMemory;   /* the handle's index cell is had before anything changes */
@@ -549,6 +582,8 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     result_={};if(!attached_ || poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
     if(record->jobs || record->maint_pins)return kIOReturnBusy;
+    VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     PhaseClock clock;
     ArmSmmu4KStatus status=observeCheap();
     native_adreno_trace_stage=11;
@@ -623,6 +658,8 @@ IOReturn NativeAdrenoVm::describe(uint64_t handle,uint64_t *iova,size_t *bytes,
 IOReturn NativeAdrenoVm::invalidateTlb()
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     ArmSmmu4KProgramResult r;
     uint64_t offset=0;
     for(const auto &region:regions_)if(region.state && region.state->context_offset)offset=region.state->context_offset;
@@ -1934,6 +1971,8 @@ IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
     uint64_t offset=0;
     for(const auto &region:regions_)if(region.state && region.state->context_offset)offset=region.state->context_offset;
     if(!offset)return kIOReturnNotReady;
+    VmOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     static const uint32_t regs[4]={0x58,0x60,0x64,0x68};
     for(unsigned i=0;i<4;++i)if(io_.read32(io_.cookie,(size_t)offset+regs[i],&out[i]))return kIOReturnIOError;
     return kIOReturnSuccess;

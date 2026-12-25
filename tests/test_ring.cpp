@@ -11,16 +11,18 @@ struct Peer {
     std::vector<std::pair<uint32_t,uint32_t>> writes;
     unsigned read_calls=0,publish=0,acquire=0,barriers=0;
     unsigned fail_write=0,fail_read=0,fail_barrier=0,fail_publish=0,fail_acquire=0;
-    bool log_order=false;std::vector<const char *> order;
+    bool log_order=false,auto_rptr_fence0=false;std::vector<const char *> order;
     Peer():regs(0x10000,0){}
 };
 static Peer peer;
 static uint64_t clock_us=0;
+static uint32_t fence[1024];
 static int write32(void *cookie,uint32_t reg,uint32_t value)
 {
     CHECK(cookie==&peer && reg<peer.regs.size());
     if(peer.writes.size()+1==peer.fail_write)return 1;
     peer.regs[reg]=value;peer.writes.emplace_back(reg,value);
+    if(reg==0x0807 && peer.auto_rptr_fence0)fence[0]=value;
     if(peer.log_order)peer.order.push_back("write");
     return 0;
 }
@@ -46,7 +48,7 @@ static int acquire(void *cookie,volatile uint32_t *words,size_t bytes)
 }
 static uint64_t now(void *cookie){CHECK(cookie==&peer);return clock_us;}
 static int idle(void *cookie){CHECK(cookie==&peer);clock_us+=1000;return 0;}
-static uint32_t ring[8192];static uint32_t fence[1024];
+static uint32_t ring[8192];
 static NativeAdrenoRingIo io{&peer,write32,read32,barrier,nullptr,nullptr};
 /* The GMU's AHB fence: the next `dropped` WPTR writes are flagged as dropped; a clear resets the flag. */
 static unsigned dropped=0,fence_reads=0,fence_clears=0;static bool flagged=false;
@@ -289,22 +291,66 @@ int main()
         r.useTable(0x5678000020000000ull);r.useContext(42);
         const uint32_t nop=0x70100000;uint32_t end=0;
         CHECK(r.submitFramed(&nop,1,&end)==kIOReturnSuccess);
+        auto op=[](uint32_t header) {return (header>>28)==7u?(header>>16)&0x7fu:0xffu;};
         bool update=false,snapshot=false,amble=false;
+        int yield_at=-1,marker_end_at=-1;
         for(size_t i=0;i<r.writePointer();++i) {
             const auto h=ring[i];if(h>>28!=7)continue;
             if((h>>16&127)==0x53) {CHECK(ring[i+1]==0x20000000 && ring[i+2]==0x56780000);update=true;}
             if((h>>16&127)==0x3d) {CHECK(update && ring[i+1]==0x108080 && ring[i+3]==0x20000000 && ring[i+4]==0x56780000);snapshot=true;}
             if((h>>16&127)==0x55) {CHECK(ring[i+1]==0x108040 && ring[i+3]==(11|(3<<20)));amble=true;}
+            if((h>>16&127)==0x6b) yield_at=(int)i;
+            if((h>>16&127)==0x65 && i+1<r.writePointer() && ring[i+1]==0x100u) marker_end_at=(int)i;
         }
         CHECK(update && snapshot && amble);
+        /* B1: CP_CONTEXT_SWITCH_YIELD (0x6b) MUST strictly precede CP_SET_MARKER(0x100) (IFPC re-enable). */
+        CHECK(yield_at>0 && marker_end_at==yield_at+5);
         CHECK(r.executedTable(&table)==kIOReturnSuccess && table==0x1234000010000000ull); // CPU queued, GPU has not executed
         fence[32]=0x20000000;fence[33]=0x56780000;
         CHECK(r.executedTable(&table)==kIOReturnSuccess && table==0x5678000020000000ull);
+        /* B1: nudgePreemptYield emits CP_CONTEXT_SWITCH_YIELD strictly BEFORE CP_SET_MARKER(0x100). */
+        const uint32_t nudge_start=r.writePointer();
+        fence[0]=nudge_start;
+        CHECK(r.nudgePreemptYield(nudge_start)==kIOReturnSuccess && r.writePointer()==((nudge_start+32u)&8191u));
+        CHECK(op(ring[(nudge_start+23)&8191])==0x65 && ring[(nudge_start+24)&8191]==0x101u);
+        CHECK(op(ring[(nudge_start+25)&8191])==0x6b && ring[(nudge_start+26)&8191]==0u &&
+              ring[(nudge_start+27)&8191]==0u && ring[(nudge_start+28)&8191]==1u && ring[(nudge_start+29)&8191]==0u);
+        CHECK(op(ring[(nudge_start+30)&8191])==0x65 && ring[(nudge_start+31)&8191]==0x100u);
+        /* B2: restorePreemptState emits PSEUDO_REG + SET_AMBLE + YIELD before MARKER(0x100) and polls RPTR == end. */
+        const uint32_t seed_start=r.writePointer();
+        fence[0]=seed_start;
+        /* Case A: static clock + stuck RPTR times out cleanly without hanging. */
+        CHECK(r.restorePreemptState(now,&peer,5)==kIOReturnTimeout);
+        const uint32_t seed_end=(seed_start+32u)&8191u;
+        CHECK(r.writePointer()==seed_end && peer.regs[0x0807]==seed_end);
+        CHECK(op(ring[(seed_start+0)&8191])==0x17 && ring[(seed_start+1)&8191]==3u);
+        CHECK(op(ring[(seed_start+2)&8191])==0x65 && ring[(seed_start+3)&8191]==0x101u);
+        CHECK(op(ring[(seed_start+4)&8191])==0x17 && ring[(seed_start+5)&8191]==0x80000001u);
+        CHECK(op(ring[(seed_start+6)&8191])==0x56 && ring[(seed_start+10)&8191]==1u &&
+              ring[(seed_start+11)&8191]==0x200000u && ring[(seed_start+12)&8191]==0u);
+        CHECK(op(ring[(seed_start+19)&8191])==0x55 && ring[(seed_start+20)&8191]==0x108040u &&
+              ring[(seed_start+22)&8191]==(11u|(3u<<20)));
+        CHECK(op(ring[(seed_start+23)&8191])==0x17 && ring[(seed_start+24)&8191]==3u);
+        CHECK(op(ring[(seed_start+25)&8191])==0x6b && ring[(seed_start+28)&8191]==1u);
+        CHECK(op(ring[(seed_start+30)&8191])==0x65 && ring[(seed_start+31)&8191]==0x100u);
+        /* Case B: CP_RB_RPTR (0x0806) advancing to end succeeds even if shadow fence[0] lags (non-8-aligned end). */
+        const uint32_t seed2_start=r.writePointer();
+        fence[0]=seed2_start;
+        peer.regs[0x0806]=(seed2_start+32u)&8191u;
+        CHECK(r.restorePreemptState(now,&peer,10)==kIOReturnSuccess);
+        /* Case C: fence[0] shadow advancing to end after WPTR write succeeds too. */
+        const uint32_t seed3_start=r.writePointer();
+        fence[0]=seed3_start;
+        peer.regs[0x0806]=0;
+        peer.auto_rptr_fence0=true;
+        CHECK(r.restorePreemptState(now,&peer,10)==kIOReturnSuccess);
+        peer.auto_rptr_fence0=false;
+
         r.setCurrent(false);peer.regs[0x0806]=8191;fence[0]=r.writePointer();
         const unsigned reads=peer.read_calls;
         CHECK(r.submitFramed(&nop,1,&end)==kIOReturnSuccess && peer.read_calls==reads);
         CHECK(r.restart(2)==kIOReturnSuccess && (fence[16]>>16&127)==0x21);
-        std::puts("PASS preemption postamble, executed table snapshot, inactive-ring read pointer and restart");
+        std::puts("PASS preemption postamble, YIELD-before-MARKER(0x100), restorePreemptState, executed table snapshot, inactive-ring read pointer and restart");
     }
 
 }

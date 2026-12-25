@@ -102,12 +102,18 @@ public:
     IOReturn endFault(uint32_t out[4]);
     /* The bank's TTBR0 as the SMMU holds it now. */
     IOReturn readTtbr0(uint64_t *out) const;
+    /* Optional refcounted board OOB hooks (e.g. GMU_OOB_GPU_SET for IFPC) guarding SMMU CB0 TTBR0/TLBSYNC/fault accesses.
+     * Propagates to the kernel VM and every process VM created via createVm(). Defaults to nullptr (no-op). */
+    void setOobHooks(bool (*acquire)(void *),void (*release)(void *),void *cookie=nullptr);
     /* A one-dword indirect buffer (CP_NOP) in the scratch page of p's address space, for the CP table-switch check. */
     IOReturn probeBuffer(NativeAdrenoProcessVm *p,uint64_t *handle,uint64_t *iova,size_t *bytes);
 private:
     uint64_t asids_[1024]{};   /* bit n: ASID n in use */
     uint32_t live_vms_=0;
     unsigned kernel_asid_=0;
+    bool (*oob_acquire_)(void *)=nullptr;
+    void (*oob_release_)(void *)=nullptr;
+    void *oob_cookie_=nullptr;
 };
 extern "C" IOReturn NativeAdrenoGpuContextBringup(volatile uint8_t *smmu,size_t bytes,unsigned bank,unsigned asid,
     unsigned slot0,unsigned sid0,unsigned slot1,unsigned sid1,void (*progress)(uint32_t),
@@ -120,4 +126,6 @@ extern "C" unsigned NativeAdrenoGpuContextInputBits();
 extern "C" NativeAdrenoVm *NativeAdrenoGpuContextVm();
 /* The board's context, for the published service's per-process address spaces (null before bring-up). */
 extern "C" NativeAdrenoGpuContext *NativeAdrenoGpuContextObject();
+/* Installs optional refcounted board OOB hooks on the board's GPU context (may be called before or after bring-up). */
+extern "C" void NativeAdrenoGpuContextSetOobHooks(bool (*acquire)(void *),void (*release)(void *),void *cookie);
 #endif

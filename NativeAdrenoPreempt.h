@@ -40,6 +40,12 @@ struct NativeAdrenoPreemptIo {
      * as a6xx_gmu.xml writes it (0x1f8c4). */
     void *gmu_cookie;
     int (*gmu_write32)(void *, uint32_t dword_offset, uint32_t value);
+    /* Optional refcounted board OOB callbacks (e.g. GMU_OOB_GPU_SET for IFPC). When installed, NativeAdrenoPreempt holds one
+     * OOB reference across preemption trigger, in-flight switch, and Ring 1 residency (loaded != 0), releasing only once back on
+     * Ring 0 with no switch in flight (or on restart/detach/dead teardown). Default nullptr preserves zero-regression behavior. */
+    void *oob_cookie = nullptr;
+    bool (*oob_acquire)(void *) = nullptr;
+    void (*oob_release)(void *) = nullptr;
 };
 
 struct NativeAdrenoPreemptStats {
@@ -67,7 +73,7 @@ class NativeAdrenoPreempt final {
     uint32_t loaded_=0;   /* the ring the CP runs */
     uint32_t next_=0;     /* the ring a switch in flight goes to */
     bool armed_=false;    /* a switch was triggered and its STOP bit not yet seen cleared */
-    bool attached_=false,keepalive_=false;
+    bool attached_=false,keepalive_=false,oob_held_=false;
     uint64_t (*now_us_)(void *)=nullptr;
     void *clock_cookie_=nullptr;
     uint64_t trigger_us_=0;
@@ -104,8 +110,12 @@ public:
     /* The interrupt's side: read CP_CONTEXT_SWITCH_CNTL; a cleared STOP bit completes the switch and makes its ring the loaded
      * one, a set one is still pending. False where nothing was in flight. */
     bool complete();
-    /* Release the power vote after the incoming ring's WPTR is restored. */
+    /* Release the power vote after the incoming ring's WPTR is restored. Releases OOB only once cleanly back on Ring 0 (!inFlight() && loaded == 0). */
     bool releaseKeepalive();
+    bool hasOob() const {return io_.oob_acquire!=nullptr && io_.oob_release!=nullptr;}
+    bool oobHeld() const {return oob_held_;}
+    bool holdOob();
+    void releaseOob();
     bool inFlight() const {return armed_;}
     uint32_t loaded() const {return loaded_;}
     uint32_t next() const {return next_;}   /* the ring the switch in flight loads */
@@ -120,7 +130,7 @@ public:
     uint32_t readCntl() const;   /* CP_CONTEXT_SWITCH_CNTL as the hardware holds it (all ones when unreadable); STOP set means a switch is not done */
     uint32_t target() const {return next_;}
     /* After a GPU reset: `ring` is the one the CP runs and nothing is in flight. */
-    void restart(uint32_t ring) {loaded_=ring;armed_=false;event_=nullptr;releaseKeepalive();}
+    void restart(uint32_t ring);
     NativeAdrenoPreemptStats stats() const {return stats_;}
     void noteDisjointSkip() {stats_.disjoint_skips=stats_.disjoint_skips+1;}
     void noteSkipped() {stats_.skipped=stats_.skipped+1;}

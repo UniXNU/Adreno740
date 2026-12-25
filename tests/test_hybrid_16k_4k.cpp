@@ -66,12 +66,16 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
 
 /* Strong overrides to verify GPU <-> DPU UBWC/DPUQ metadata hooks cleanly. */
 static bool g_ubwc_ready = false;
+static bool g_companion_note_ok = true;
 static uint64_t g_dpu_scanout_pa = 0;
 static uint64_t g_last_ubw4_pa = 0;
 static uint64_t g_last_cleared_ubw4_pa = 0;
 static uint64_t g_last_companion_anchor = 0;
 static void *g_last_companion_desc = nullptr;
 static void *g_last_cleared_companion = nullptr;
+static uint64_t g_last_cleared_anchor = 0;
+static unsigned g_cleared_anchor_calls = 0;
+static unsigned g_cleared_companion_calls = 0;
 
 extern "C" bool native_adreno_dpu_ubwc_ready(void) { return g_ubwc_ready; }
 extern "C" bool native_adreno_is_dpu_scanout_surface(uint64_t pa) { return pa && pa == g_dpu_scanout_pa; }
@@ -80,12 +84,20 @@ extern "C" bool native_adreno_note_ubwc_surface(uint64_t pa, uint32_t, uint32_t,
     return true;
 }
 extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor, void *desc, uint32_t, uint32_t, uint32_t, uint32_t) {
+    if (!g_companion_note_ok) return false;
     g_last_companion_anchor = anchor;
     g_last_companion_desc = desc;
     return true;
 }
 extern "C" void native_adreno_clear_ubwc_surface(uint64_t pa) { g_last_cleared_ubw4_pa = pa; }
-extern "C" void native_adreno_clear_ubwc_by_companion(void *desc) { g_last_cleared_companion = desc; }
+extern "C" void native_adreno_clear_ubwc_by_companion(void *desc) {
+    g_last_cleared_companion = desc;
+    ++g_cleared_companion_calls;
+}
+extern "C" void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
+    g_last_cleared_anchor = anchor_pa;
+    ++g_cleared_anchor_calls;
+}
 
 #define SMMU_BYTES 0x40000
 alignas(8) static uint32_t g_mmio[SMMU_BYTES / 4];
@@ -277,6 +289,136 @@ int main() {
         CHECK(drain.ready(1, 25, 20));
     }
 
-    std::printf("PASS: 16 KiB CPU + 4 KiB GPU hybrid geometry, backing, system/import BOs, 16K-backed 4K SMMU tables (2M/64K/4K), and GPU<->DPU scanout sync\n");
+    /* 7. Kernel "UBW0" anchor unpair + "UBWC" kIOReturnNoResources + in-place "UBW4" unpair before busy guard. */
+    {
+        reset_mmio();
+        const ArmSmmu4KIo io{ g_mmio, SMMU_BYTES, rd32, rd64, wr32, wr64, bar };
+        NativeAdrenoTablePages tables;
+        ArmSmmu4KLiveArena arena{};
+        ArmSmmu4KLiveState state{};
+        ArmSmmu4KLiveVisibility vis{};
+        CHECK(NativeAdrenoPrepareSmmuMemory(&tables, 44, 40, 0, UINT64_C(1) << 40, 0, size_t((UINT64_C(1) << 40) / 4096), &arena, &state, &vis) == kIOReturnSuccess);
+        ArmSmmu4KContextConfig ctx{ &arena.config, nullptr, &state.tables, nullptr, 0x4c017e18u, 0x1433u, 0x12, 1, 1, 1, 0 };
+        ArmSmmu4KProgramResult pr{};
+        CHECK(ArmSmmu4KProgramDisabledContext(&io, 0, &ctx, 4, &pr) == ArmSmmu4KSuccess);
+        ArmSmmu4KStream routes[2] = { {0, 0}, {1, 1} };
+        ArmSmmu4KStreamState sstate{};
+        ArmSmmu4KStreamResult sres{};
+        CHECK(ArmSmmu4KAttachStreams(&io, &sstate, routes, 2, 0, &ctx, &sres) == ArmSmmu4KSuccess);
+
+        NativeAdrenoVm vm;
+        NativeAdrenoVmRegion lower{ &tables, &arena, &state };
+        CHECK(vm.attach(&io, &ctx, &sstate, &lower, nullptr, 1024, 4096) == kIOReturnSuccess);
+
+        static uint32_t ring_buf[2048]{}, fence_buf[256]{}, cp_rptr = 0;
+        NativeAdrenoRingIo rio{ nullptr,
+            [](void *, uint32_t, uint32_t) { return 0; },
+            [](void *, uint32_t reg, uint32_t *v) { *v = (reg == 0x0806) ? cp_rptr : 0u; return 0; },
+            [](void *) { return 0; }, nullptr, nullptr };
+        NativeAdrenoRingCache rcache{ nullptr,
+            [](void *, const volatile uint32_t *, size_t) { return 0; },
+            [](void *, volatile uint32_t *, size_t) { return 0; } };
+        NativeAdrenoRing ring;
+        CHECK(ring.attach(&rio, &rcache, ring_buf, sizeof(ring_buf), 0x100000, fence_buf, sizeof(fence_buf), 0x108000) == kIOReturnSuccess);
+        NativeAdrenoSubmit submit;
+        CHECK(submit.attach(&vm, &ring) == kIOReturnSuccess);
+
+        NativeAdrenoUserClient client;
+        CHECK(client.open(NativeAdrenoAbiVersion, &vm, &submit, &ring, 44, 40) == kIOReturnSuccess);
+
+        void *const task = reinterpret_cast<void *>(0x77);
+        fixture.mode = Contiguous;
+        fixture.next_physical = 0x60000000;
+        NativeAdrenoAbiBoImport impReq{};
+        NativeAdrenoAbiBoAllocReply anchorRep{}, compRep{}, ubw4Rep{}, ownedRep{};
+        impReq.address = 0x30000000; impReq.bytes = 16384;
+        CHECK(client.importBo(&impReq, task, &anchorRep) == kIOReturnSuccess);
+        const uint64_t anchor_pa = 0x60000000;
+
+        fixture.next_physical = 0x61000000;
+        impReq.address = 0x31000000; impReq.bytes = 16384;
+        CHECK(client.importBo(&impReq, task, &compRep) == kIOReturnSuccess);
+
+        fixture.next_physical = 0x62000000;
+        impReq.address = 0x32000000; impReq.bytes = 16384;
+        CHECK(client.importBo(&impReq, task, &ubw4Rep) == kIOReturnSuccess);
+        const uint64_t ubw4_pa = 0x62000000;
+
+        NativeAdrenoAbiBoAlloc ownedReq{ 16384, 12, 0 };
+        CHECK(client.allocBo(&ownedReq, &ownedRep) == kIOReturnSuccess);
+
+        /* Set normal user metadata on anchor first to prove "UBW0" never corrupts normal metadata. */
+        NativeAdrenoAbiMetadata meta{}, outMeta{};
+        meta.handle = anchorRep.handle; meta.bytes = 4; std::memcpy(meta.text, "NORM", 4);
+        CHECK(client.setMetadata(&meta) == kIOReturnSuccess);
+
+        /* Pair companion via "UBWC"; verify kIOReturnNoResources when companion registry is full. */
+        g_ubwc_ready = true;
+        g_companion_note_ok = false;
+        NativeAdrenoAbiMetadata pairMeta{};
+        pairMeta.handle = anchorRep.handle; pairMeta.bytes = 28;
+        std::memcpy(pairMeta.text, "UBWC", 4);
+        std::memcpy(pairMeta.text + 4, &compRep.handle, sizeof(compRep.handle));
+        uint32_t ubwc_dims[4] = { 1280u, 720u, 5120u, 16384u };
+        std::memcpy(pairMeta.text + 12, ubwc_dims, sizeof(ubwc_dims));
+        CHECK(client.setMetadata(&pairMeta) == kIOReturnNoResources);
+
+        g_companion_note_ok = true;
+        g_last_companion_anchor = 0; g_last_companion_desc = nullptr;
+        CHECK(client.setMetadata(&pairMeta) == kIOReturnSuccess);
+        CHECK(g_last_companion_anchor == anchor_pa && g_last_companion_desc != nullptr);
+
+        /* "UBW0" exact 4-byte wire format on anchor BO calls native_adreno_clear_ubwc_by_anchor(anchor_pa). */
+        g_last_cleared_anchor = 0; g_cleared_anchor_calls = 0;
+        NativeAdrenoAbiMetadata unpair{};
+        unpair.handle = anchorRep.handle; unpair.bytes = 4; unpair.reserved = 0;
+        std::memcpy(unpair.text, "UBW0", 4);
+        CHECK(client.setMetadata(&unpair) == kIOReturnSuccess);
+        CHECK(g_cleared_anchor_calls == 1 && g_last_cleared_anchor == anchor_pa);
+
+        /* Idempotent repeat call & works cleanly even when g_ubwc_ready == false. */
+        g_ubwc_ready = false;
+        CHECK(client.setMetadata(&unpair) == kIOReturnSuccess);
+        CHECK(g_cleared_anchor_calls == 2 && g_last_cleared_anchor == anchor_pa);
+
+        /* Anchor normal metadata ("NORM") and companion metadata ("UBWC") are completely preserved! */
+        NativeAdrenoAbiMetadata getReq{ anchorRep.handle, NativeAdrenoAbiMetadataBytes, 0, {} };
+        CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess &&
+              outMeta.bytes == 4 && std::memcmp(outMeta.text, "NORM", 4) == 0);
+        getReq.handle = compRep.handle;
+        CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess &&
+              outMeta.bytes == 4 && std::memcmp(outMeta.text, "UBWC", 4) == 0);
+
+        /* In-place "UBW4" anchor BO can ALSO be unpaired cleanly via "UBW0" (runs BEFORE the UBW4 busy guard). */
+        g_ubwc_ready = true;
+        NativeAdrenoAbiMetadata ubw4Meta{};
+        ubw4Meta.handle = ubw4Rep.handle; ubw4Meta.bytes = 20;
+        std::memcpy(ubw4Meta.text, "UBW4", 4);
+        std::memcpy(ubw4Meta.text + 4, ubwc_dims, sizeof(ubwc_dims));
+        CHECK(client.setMetadata(&ubw4Meta) == kIOReturnSuccess && g_last_ubw4_pa == ubw4_pa);
+        unpair.handle = ubw4Rep.handle;
+        CHECK(client.setMetadata(&unpair) == kIOReturnSuccess);
+        CHECK(g_cleared_anchor_calls == 3 && g_last_cleared_anchor == ubw4_pa);
+
+        /* Refusals: non-imported (owned) BO and invalid handle fail with kIOReturnBadArgument without calling hook. */
+        unpair.handle = ownedRep.handle;
+        CHECK(client.setMetadata(&unpair) == kIOReturnBadArgument && g_cleared_anchor_calls == 3);
+        unpair.handle = 999999;
+        CHECK(client.setMetadata(&unpair) == kIOReturnBadArgument && g_cleared_anchor_calls == 3);
+
+        /* Companion freeBo() still cleanly calls native_adreno_clear_ubwc_by_companion() (idempotent). */
+        g_cleared_companion_calls = 0; g_last_cleared_companion = nullptr;
+        NativeAdrenoAbiBoFree freeReq{ compRep.handle };
+        CHECK(client.freeBo(&freeReq) == kIOReturnSuccess);
+        CHECK(g_cleared_companion_calls == 1 && g_last_cleared_companion != nullptr);
+
+        NativeAdrenoRingClock clk{ nullptr, [](void *) -> uint64_t { return 0; }, nullptr };
+        CHECK(client.releaseAll(&clk, 1000) == kIOReturnSuccess);
+        CHECK(submit.detach() == kIOReturnSuccess && ring.detach() == kIOReturnSuccess && vm.detach() == kIOReturnSuccess);
+        CHECK(tables.release() == kIOReturnSuccess);
+        CHECK(fixture.live.empty() && fixture.imports_live == 0 && fixture.metadata.empty());
+    }
+
+    std::printf("PASS: 16 KiB CPU + 4 KiB GPU hybrid geometry, backing, system/import BOs, 16K-backed 4K SMMU tables (2M/64K/4K), GPU<->DPU scanout sync, and UBW0 anchor unpair\n");
     return 0;
 }

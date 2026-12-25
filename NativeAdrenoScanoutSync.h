@@ -135,6 +135,7 @@ bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes, uint32_t
 bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) __attribute__((weak));
 void native_adreno_clear_ubwc_surface(uint64_t first_pa) __attribute__((weak));
 void native_adreno_clear_ubwc_by_companion(void *companion_desc) __attribute__((weak));
+void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) __attribute__((weak));
 
 /* Strong producer-side exports provided by Adreno740 (NativeAdrenoPublish.cpp). */
 void native_adreno_scanout_released(void);

@@ -303,11 +303,11 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     if(n)n=packet(words,n,RingWaitTimestamp,bvWait,4);
     if(n)n=packet(words,n,RingFenceOpcode,fence,4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
-    if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n && yield) {
         const uint32_t floor[4]={0,0,1,0};
         if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
     }
+    if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n!=total)return poison();
     for(uint32_t i=0;i<total;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+total)&mask;return kIOReturnSuccess;
@@ -426,8 +426,8 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     const uint32_t used=(next_-rptr)&mask;
     /* A bare CP_CONTEXT_SWITCH_YIELD after an idle ring already passed RM6_IB1LIST_END (0x100) is consumed
      * without clearing STOP=1 on A740 SQE. Re-bracket with PSEUDO_REG + POSTAMBLE + THREAD_CONTROL(BOTH)
-     * + MARKER(DIRECT_RENDER, 0x101, 0x100) + YIELD (32 words). */
-    constexpr uint32_t RingNudgeWords=2u+13u+4u+2u+2u+2u+2u+5u;
+     * + MARKER(DIRECT_RENDER, 0x101) + YIELD + MARKER(0x100) (32 words) so IFPC cannot re-arm before YIELD. */
+    constexpr uint32_t RingNudgeWords=2u+13u+4u+2u+2u+2u+5u+2u;
     if(RingNudgeWords+8>size_words-used)return kIOReturnNoResources;
     uint32_t words[RingNudgeWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,both=RingThreadBoth,mDirect=1u,mStart=0x101,mEnd=0x100;
@@ -442,8 +442,8 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&mDirect,1);
     if(n)n=packet(words,n,RingSetMarker,&mStart,1);
-    if(n)n=packet(words,n,RingSetMarker,&mEnd,1);
     if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
+    if(n)n=packet(words,n,RingSetMarker,&mEnd,1);
     if(n!=RingNudgeWords)return poison();
     for(uint32_t i=0;i<RingNudgeWords;++i)ring_[(next_+i)&mask]=words[i];
     const uint32_t end=(next_+RingNudgeWords)&mask;
@@ -452,6 +452,54 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     next_=end;
     restore_wptr_=false;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *),void *clock_cookie,uint32_t timeout_us)
+{
+    if(!attached_ || poisoned_ || !preempt_ || !current_)return kIOReturnNotReady;
+    const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+    uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+    if(status)return status;
+    const uint32_t used=(next_-rptr)&mask;
+    /* 32 dwords (128 bytes = 4 * RingBlockBytes so the CP RPTR shadow advances cleanly to end):
+     * THREAD_CONTROL(BOTH) + SET_MARKER(0x101) + THREAD_CONTROL(SYNC|BR) + SET_PSEUDO_REG + SET_AMBLE +
+     * THREAD_CONTROL(BOTH) + CP_CONTEXT_SWITCH_YIELD + SET_MARKER(0x100). */
+    constexpr uint32_t RingRestorePreemptWords=2u+2u+2u+13u+4u+2u+5u+2u;
+    if(RingRestorePreemptWords+8>size_words-used)return kIOReturnNoResources;
+    uint32_t words[RingRestorePreemptWords]={0};
+    const uint32_t br=RingSyncThreads|RingThreadBr,both=RingThreadBoth,mStart=0x101,mEnd=0x100;
+    const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
+        RingPseudoNonPrivSave,0,0,RingPseudoCounter,0,0};
+    const uint64_t ambleAddr=fence_iova_+RingPostambleOffset;
+    const uint32_t amble[3]={(uint32_t)ambleAddr,(uint32_t)(ambleAddr>>32),RingPostambleWords|(3u<<20)};
+    const uint32_t floor[4]={0,0,1,0};
+    size_t n=packet(words,0,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingSetMarker,&mStart,1);
+    if(n)n=packet(words,n,RingThreadControl,&br,1);
+    if(n)n=packet(words,n,RingSetPseudoReg,pseudo,12);
+    if(n)n=packet(words,n,RingSetAmble,amble,3);
+    if(n)n=packet(words,n,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
+    if(n)n=packet(words,n,RingSetMarker,&mEnd,1);
+    if(n!=RingRestorePreemptWords)return poison();
+    for(uint32_t i=0;i<RingRestorePreemptWords;++i)ring_[(next_+i)&mask]=words[i];
+    const uint32_t end=(next_+RingRestorePreemptWords)&mask;
+    if(cache_.publish(cache_.cookie,ring_,ring_bytes_) || io_.barrier(io_.cookie))return poison();
+    if(writeWptr(end))return kIOReturnIOError;
+    next_=end;
+    restore_wptr_=false;
+    const uint64_t start=now_us?now_us(clock_cookie):0;
+    for(uint32_t polls=0;;++polls) {
+        status=readRptr(&rptr);
+        if(status)return status;
+        if(rptr==end)return kIOReturnSuccess;
+        if(!secondary_ && io_.read32) {
+            uint32_t hw_rptr=0;
+            if(io_.read32(io_.cookie,RingRptr,&hw_rptr))return poison();
+            if(hw_rptr==end) {rptr_shadow_=end;return kIOReturnSuccess;}
+        }
+        if((now_us && now_us(clock_cookie)-start>=timeout_us) || polls>=timeout_us)return kIOReturnTimeout;
+        IODelay(1);
+    }
 }
 /* CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR, WPTR 0 and CP_SCRATCH(2), then the read pointer the CP reports. */
 IOReturn NativeAdrenoRing::program()
