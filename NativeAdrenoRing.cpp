@@ -303,11 +303,11 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     if(n)n=packet(words,n,RingWaitTimestamp,bvWait,4);
     if(n)n=packet(words,n,RingFenceOpcode,fence,4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n && yield) {
         const uint32_t floor[4]={0,0,1,0};
         if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
     }
-    if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n!=total)return poison();
     for(uint32_t i=0;i<total;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+total)&mask;return kIOReturnSuccess;
@@ -426,8 +426,9 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     const uint32_t used=(next_-rptr)&mask;
     /* A bare CP_CONTEXT_SWITCH_YIELD after an idle ring already passed RM6_IB1LIST_END (0x100) is consumed
      * without clearing STOP=1 on A740 SQE. Re-bracket with PSEUDO_REG + POSTAMBLE + THREAD_CONTROL(BOTH)
-     * + MARKER(DIRECT_RENDER, 0x101) + YIELD + MARKER(0x100) (32 words) so IFPC cannot re-arm before YIELD. */
-    constexpr uint32_t RingNudgeWords=2u+13u+4u+2u+2u+2u+5u+2u;
+     * + MARKER(DIRECT_RENDER, 0x101, 0x100) + YIELD (32 words), matching upstream Linux a6xx_gpu.c:630-635
+     * (CP_SET_MARKER(0x100) strictly BEFORE CP_CONTEXT_SWITCH_YIELD; GMU_OOB_GPU_SET keeps GX awake). */
+    constexpr uint32_t RingNudgeWords=2u+13u+4u+2u+2u+2u+2u+5u;
     if(RingNudgeWords+8>size_words-used)return kIOReturnNoResources;
     uint32_t words[RingNudgeWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,both=RingThreadBoth,mDirect=1u,mStart=0x101,mEnd=0x100;
@@ -442,8 +443,8 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&mDirect,1);
     if(n)n=packet(words,n,RingSetMarker,&mStart,1);
-    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
     if(n)n=packet(words,n,RingSetMarker,&mEnd,1);
+    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
     if(n!=RingNudgeWords)return poison();
     for(uint32_t i=0;i<RingNudgeWords;++i)ring_[(next_+i)&mask]=words[i];
     const uint32_t end=(next_+RingNudgeWords)&mask;
@@ -462,8 +463,8 @@ IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *),void *
     const uint32_t used=(next_-rptr)&mask;
     /* 32 dwords (128 bytes = 4 * RingBlockBytes so the CP RPTR shadow advances cleanly to end):
      * THREAD_CONTROL(BOTH) + SET_MARKER(0x101) + THREAD_CONTROL(SYNC|BR) + SET_PSEUDO_REG + SET_AMBLE +
-     * THREAD_CONTROL(BOTH) + CP_CONTEXT_SWITCH_YIELD + SET_MARKER(0x100). */
-    constexpr uint32_t RingRestorePreemptWords=2u+2u+2u+13u+4u+2u+5u+2u;
+     * THREAD_CONTROL(BOTH) + SET_MARKER(0x100) + CP_CONTEXT_SWITCH_YIELD (upstream Linux a6xx_gpu.c order). */
+    constexpr uint32_t RingRestorePreemptWords=2u+2u+2u+13u+4u+2u+2u+5u;
     if(RingRestorePreemptWords+8>size_words-used)return kIOReturnNoResources;
     uint32_t words[RingRestorePreemptWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,both=RingThreadBoth,mStart=0x101,mEnd=0x100;
@@ -478,8 +479,8 @@ IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *),void *
     if(n)n=packet(words,n,RingSetPseudoReg,pseudo,12);
     if(n)n=packet(words,n,RingSetAmble,amble,3);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
-    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
     if(n)n=packet(words,n,RingSetMarker,&mEnd,1);
+    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
     if(n!=RingRestorePreemptWords)return poison();
     for(uint32_t i=0;i<RingRestorePreemptWords;++i)ring_[(next_+i)&mask]=words[i];
     const uint32_t end=(next_+RingRestorePreemptWords)&mask;
