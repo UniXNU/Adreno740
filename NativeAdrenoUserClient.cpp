@@ -434,12 +434,18 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         if(entry->memory.imported())submit_->trackImportedSurfaceUnmap(&entry->memory);
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
-    if(entry->imported && entry->metadata_bytes==20u &&
-       memcmp(entry->metadata,"UBW4",4)==0 && entry->memory.spanCount()) {
-        native_adreno_clear_ubwc_surface(entry->memory.spans()[0].physical);
-    } else if(entry->imported && entry->metadata_bytes==4u &&
-       memcmp(entry->metadata,"UBWC",4)==0 && entry->memory.importedDescriptor()) {
-        native_adreno_clear_ubwc_by_companion(entry->memory.importedDescriptor());
+    if(entry->imported && entry->memory.spanCount()) {
+        const uint64_t pa=entry->memory.spans()[0].physical;
+        if(entry->metadata_bytes==20u && memcmp(entry->metadata,"UBW4",4)==0) {
+            native_adreno_clear_ubwc_surface(pa);
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+        } else if(entry->metadata_bytes==4u && memcmp(entry->metadata,"UBWC",4)==0 &&
+                  entry->memory.importedDescriptor()) {
+            native_adreno_clear_ubwc_by_companion(entry->memory.importedDescriptor());
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+        }
     }
     const size_t bytes=entry->memory.bytes();
     const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
@@ -1046,10 +1052,17 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
-    if(request->bytes>=4u && memcmp(request->text,"UBW0",4)==0) {
+    if(request->bytes==4u && memcmp(request->text,"UBW0",4)==0) {
         if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
            !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
-        native_adreno_clear_ubwc_by_anchor(entry->memory.spans()[0].physical);
+        const uint64_t pa=entry->memory.spans()[0].physical;
+        if(entry->metadata_bytes==20u && memcmp(entry->metadata,"UBW4",4)==0) {
+            native_adreno_clear_ubwc_surface(pa);
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+        } else {
+            native_adreno_clear_ubwc_by_anchor(pa);
+        }
         return kIOReturnSuccess;
     }
     if(entry->imported &&

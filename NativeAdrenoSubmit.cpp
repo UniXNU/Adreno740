@@ -633,11 +633,12 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
 {
     (void)clock;
     if(!preemption())return;
+    if(preempt_dead_)return;
     /* A switch the interrupt saw finish (or that finished while its handler could not take the lock) is taken first. */
     if(preempt_.inFlight()) {
         if(!completeSwitch()) {
             /* The CP never finished a switch: no more are tried (the restart in recover() brings the CP back). */
-            if(!preempt_dead_ && preempt_.timedOut(PreemptSwitchTimeoutUs)) {
+            if(preempt_.timedOut(PreemptSwitchTimeoutUs)) {
                 uint32_t progress[6]={};
                 (void)ring(0)->progressState(progress);
                 {
@@ -735,7 +736,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
 /* The interrupt's side: a completed switch makes its ring the loaded one and gives that ring's write pointer. */
 bool NativeAdrenoSubmit::completeSwitch()
 {
-    if(!preemption() || !preempt_.inFlight())return false;
+    if(!preemption() || preempt_dead_ || !preempt_.inFlight())return false;
     if(!preempt_.complete())return false;
     NativeAdrenoRing *const now=ring(preempt_.loaded());
     for(unsigned i=0;i<ring_count_;++i)ring(i)->setCurrent(false);

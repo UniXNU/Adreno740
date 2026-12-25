@@ -397,8 +397,14 @@ int main() {
         std::memcpy(ubw4Meta.text + 4, ubwc_dims, sizeof(ubwc_dims));
         CHECK(client.setMetadata(&ubw4Meta) == kIOReturnSuccess && g_last_ubw4_pa == ubw4_pa);
         unpair.handle = ubw4Rep.handle;
+        g_last_cleared_ubw4_pa = 0;
         CHECK(client.setMetadata(&unpair) == kIOReturnSuccess);
-        CHECK(g_cleared_anchor_calls == 3 && g_last_cleared_anchor == ubw4_pa);
+        CHECK(g_cleared_anchor_calls == 2 && g_last_cleared_ubw4_pa == ubw4_pa);
+        getReq.handle = ubw4Rep.handle;
+        CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0);
+        g_last_cleared_ubw4_pa = 0;
+        CHECK(client.setMetadata(&unpair) == kIOReturnSuccess);
+        CHECK(g_last_cleared_ubw4_pa == 0 && g_cleared_anchor_calls == 3);
 
         /* Refusals: non-imported (owned) BO and invalid handle fail with kIOReturnBadArgument without calling hook. */
         unpair.handle = ownedRep.handle;
