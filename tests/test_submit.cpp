@@ -746,10 +746,10 @@ int main()
             const uint32_t expected_wptr=(before_wptr+32u)&8191u;
             CHECK(native_adreno_preempt_nudges==nudges0+1 && low.writePointer()==expected_wptr && cp.regs[0x0807]==expected_wptr &&
                   cp.regs[0x08a0]==0x341u);
-            /* Re-bracketed 32-word yield: THREAD_CONTROL(BR|SYNC), PSEUDO_REG, SET_AMBLE, THREAD_CONTROL(BOTH), MARKER(1, 0x101), YIELD, MARKER(0x100). */
-            CHECK(lowmem[(before_wptr+25)&8191]==0x706b0004u && lowmem[(before_wptr+26)&8191]==0u &&
-                  lowmem[(before_wptr+27)&8191]==0u && lowmem[(before_wptr+28)&8191]==1u && lowmem[(before_wptr+29)&8191]==0u &&
-                  ((lowmem[(before_wptr+30)&8191]>>16)&0x7fu)==0x65u && lowmem[(before_wptr+31)&8191]==0x100u);
+            /* Re-bracketed 32-word yield: THREAD_CONTROL(BR|SYNC), PSEUDO_REG, SET_AMBLE, THREAD_CONTROL(BOTH), MARKER(1, 0x101, 0x100), YIELD. */
+            CHECK(((lowmem[(before_wptr+25)&8191]>>16)&0x7fu)==0x65u && lowmem[(before_wptr+26)&8191]==0x100u &&
+                  lowmem[(before_wptr+27)&8191]==0x706b0004u && lowmem[(before_wptr+28)&8191]==0u &&
+                  lowmem[(before_wptr+29)&8191]==0u && lowmem[(before_wptr+30)&8191]==1u && lowmem[(before_wptr+31)&8191]==0u);
             cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.submit.deadReason()==0 && p.ring.current());
         }
         /* 4. Idle-stuck ring 1 -> ring 0 Subcase B: ring-1 job queued mid-switch -> deferred WPTR flushed without extra yield. */
@@ -1354,8 +1354,8 @@ int main()
             CHECK(oob.depth==1 && oob.acquires==1 && oob.releases==0 && oob.saw_seed_before_stop);
             CHECK(p.ring.writePointer()==((r0_before+32u)&8191u) && (cp.regs[0x08a0]&1u));
             CHECK(((ringmem[(r0_before+6)&8191]>>16)&0x7fu)==0x56u && ((ringmem[(r0_before+19)&8191]>>16)&0x7fu)==0x55u);
-            CHECK(((ringmem[(r0_before+25)&8191]>>16)&0x7fu)==0x6bu && ((ringmem[(r0_before+30)&8191]>>16)&0x7fu)==0x65u &&
-                  ringmem[(r0_before+31)&8191]==0x100u);
+            CHECK(((ringmem[(r0_before+25)&8191]>>16)&0x7fu)==0x65u && ringmem[(r0_before+26)&8191]==0x100u &&
+                  ((ringmem[(r0_before+27)&8191]>>16)&0x7fu)==0x6bu);
             /* 0 -> 1 completes: OOB MUST STAY HELD during Ring 1 residency! */
             cp.regs[0x08a0]=0x340;
             CHECK(p.submit.preemptIrq());

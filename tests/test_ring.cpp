@@ -303,20 +303,20 @@ int main()
             if((h>>16&127)==0x65 && i+1<r.writePointer() && ring[i+1]==0x100u) marker_end_at=(int)i;
         }
         CHECK(update && snapshot && amble);
-        /* B1: CP_CONTEXT_SWITCH_YIELD (0x6b) MUST strictly precede CP_SET_MARKER(0x100) (IFPC re-enable). */
-        CHECK(yield_at>0 && marker_end_at==yield_at+5);
+        /* Upstream Linux a6xx_gpu.c:630-635 order: CP_SET_MARKER(0x100) MUST strictly precede CP_CONTEXT_SWITCH_YIELD (0x6b). */
+        CHECK(marker_end_at>0 && yield_at==marker_end_at+2);
         CHECK(r.executedTable(&table)==kIOReturnSuccess && table==0x1234000010000000ull); // CPU queued, GPU has not executed
         fence[32]=0x20000000;fence[33]=0x56780000;
         CHECK(r.executedTable(&table)==kIOReturnSuccess && table==0x5678000020000000ull);
-        /* B1: nudgePreemptYield emits CP_CONTEXT_SWITCH_YIELD strictly BEFORE CP_SET_MARKER(0x100). */
+        /* nudgePreemptYield emits CP_SET_MARKER(0x100) strictly BEFORE CP_CONTEXT_SWITCH_YIELD (0x6b). */
         const uint32_t nudge_start=r.writePointer();
         fence[0]=nudge_start;
         CHECK(r.nudgePreemptYield(nudge_start)==kIOReturnSuccess && r.writePointer()==((nudge_start+32u)&8191u));
         CHECK(op(ring[(nudge_start+23)&8191])==0x65 && ring[(nudge_start+24)&8191]==0x101u);
-        CHECK(op(ring[(nudge_start+25)&8191])==0x6b && ring[(nudge_start+26)&8191]==0u &&
-              ring[(nudge_start+27)&8191]==0u && ring[(nudge_start+28)&8191]==1u && ring[(nudge_start+29)&8191]==0u);
-        CHECK(op(ring[(nudge_start+30)&8191])==0x65 && ring[(nudge_start+31)&8191]==0x100u);
-        /* B2: restorePreemptState emits PSEUDO_REG + SET_AMBLE + YIELD before MARKER(0x100) and polls RPTR == end. */
+        CHECK(op(ring[(nudge_start+25)&8191])==0x65 && ring[(nudge_start+26)&8191]==0x100u);
+        CHECK(op(ring[(nudge_start+27)&8191])==0x6b && ring[(nudge_start+28)&8191]==0u &&
+              ring[(nudge_start+29)&8191]==0u && ring[(nudge_start+30)&8191]==1u && ring[(nudge_start+31)&8191]==0u);
+        /* restorePreemptState emits PSEUDO_REG + SET_AMBLE + MARKER(0x100) before YIELD and polls RPTR == end. */
         const uint32_t seed_start=r.writePointer();
         fence[0]=seed_start;
         /* Case A: static clock + stuck RPTR times out cleanly without hanging. */
@@ -331,8 +331,8 @@ int main()
         CHECK(op(ring[(seed_start+19)&8191])==0x55 && ring[(seed_start+20)&8191]==0x108040u &&
               ring[(seed_start+22)&8191]==(11u|(3u<<20)));
         CHECK(op(ring[(seed_start+23)&8191])==0x17 && ring[(seed_start+24)&8191]==3u);
-        CHECK(op(ring[(seed_start+25)&8191])==0x6b && ring[(seed_start+28)&8191]==1u);
-        CHECK(op(ring[(seed_start+30)&8191])==0x65 && ring[(seed_start+31)&8191]==0x100u);
+        CHECK(op(ring[(seed_start+25)&8191])==0x65 && ring[(seed_start+26)&8191]==0x100u);
+        CHECK(op(ring[(seed_start+27)&8191])==0x6b && ring[(seed_start+30)&8191]==1u);
         /* Case B: CP_RB_RPTR (0x0806) advancing to end succeeds even if shadow fence[0] lags (non-8-aligned end). */
         const uint32_t seed2_start=r.writePointer();
         fence[0]=seed2_start;
@@ -350,7 +350,7 @@ int main()
         const unsigned reads=peer.read_calls;
         CHECK(r.submitFramed(&nop,1,&end)==kIOReturnSuccess && peer.read_calls==reads);
         CHECK(r.restart(2)==kIOReturnSuccess && (fence[16]>>16&127)==0x21);
-        std::puts("PASS preemption postamble, YIELD-before-MARKER(0x100), restorePreemptState, executed table snapshot, inactive-ring read pointer and restart");
+        std::puts("PASS preemption postamble, MARKER(0x100)-before-YIELD, restorePreemptState, executed table snapshot, inactive-ring read pointer and restart");
     }
 
 }
