@@ -128,8 +128,11 @@ public:
     /* Gives the waiting write pointer again; after a switch into this ring, and after a restart. */
     IOReturn restoreWptr();
     /* Wakes an idle SQE parked at RPTR == WPTR == hw_wptr with STOP armed: flushes deferred words when next_ != hw_wptr,
-     * or appends a bare 5-dword CP_CONTEXT_SWITCH_YIELD and advances CP_RB_WPTR when next_ == hw_wptr. */
+     * or appends a re-bracketed CP_CONTEXT_SWITCH_YIELD before CP_SET_MARKER(0x100) and advances CP_RB_WPTR when next_ == hw_wptr. */
     IOReturn nudgePreemptYield(uint32_t hw_wptr);
+    /* Re-seeds this ring's volatile GX-domain SQE preemption pseudo-registers (CP_SET_PSEUDO_REG + CP_SET_AMBLE) and waits for
+     * RPTR == WPTR before triggering a 0 -> 1 preemption out of an idle ring whose GX domain may have IFPC-collapsed. */
+    IOReturn restorePreemptState(uint64_t (*now_us)(void *),void *clock_cookie,uint32_t timeout_us);
     /* Fills this ring's preemption record (msm's a6xx_preempt_record): its base, its read-pointer shadow, its BV shadow, its CP_RB_CNTL
      * and the write pointer the CP resumes at. */
     IOReturn writePreemptRecord(uint8_t *record) const;

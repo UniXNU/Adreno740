@@ -10,6 +10,30 @@ static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsI
     GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};
 static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
     GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuPageBytes,GpuPageBytes,GpuRingBytes,GpuPageBytes};
+namespace {
+struct GpuCtxOobScope {
+    void (*release)(void *)=nullptr;
+    void *cookie=nullptr;
+    bool ok=true;
+    GpuCtxOobScope(bool (*acq)(void *),void (*rel)(void *),void *ck)
+    {
+        if(acq && rel) {
+            if(acq(ck)) {release=rel;cookie=ck;}
+            else ok=false;
+        }
+    }
+    ~GpuCtxOobScope() {if(release)release(cookie);}
+    GpuCtxOobScope(const GpuCtxOobScope &)=delete;
+    GpuCtxOobScope &operator=(const GpuCtxOobScope &)=delete;
+};
+}
+void NativeAdrenoGpuContext::setOobHooks(bool (*acquire)(void *),void (*release)(void *),void *cookie)
+{
+    oob_acquire_=acquire && release?acquire:nullptr;
+    oob_release_=acquire && release?release:nullptr;
+    oob_cookie_=acquire && release?cookie:nullptr;
+    vm_.setOobHooks(oob_acquire_,oob_release_,oob_cookie_);
+}
 IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,unsigned asid,const unsigned slots[2],
     const uint16_t sids[2],void (*progress)(uint32_t),NativeAdrenoGmuContextReport *report)
 {
@@ -103,6 +127,8 @@ IOReturn NativeAdrenoGpuContext::enableSwitching()
 IOReturn NativeAdrenoGpuContext::writeTtbr0(uint64_t ttbr0)
 {
     if(!ready_ || !smmu_.configHandle()->ttbr0_switched)return kIOReturnNotReady;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     ArmSmmu4KProgramResult r;
     return ArmSmmu4KWriteContextTtbr0(smmu_.ioHandle(),smmu_.stateHandle()->context_offset,ttbr0,&r)==ArmSmmu4KSuccess?
         kIOReturnSuccess:kIOReturnIOError;
@@ -111,6 +137,8 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
 {
     if(!out)return kIOReturnBadArgument;*out=nullptr;
     if(!ready_ || !smmu_.configHandle()->ttbr0_switched)return kIOReturnNotReady;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     unsigned asid=0;
     for(unsigned a=16;a<65536;++a)if(a!=kernel_asid_ && !(asids_[a>>6]>>(a&63)&1)) {asid=a;break;}
     if(!asid) {native_adreno_table_switches[6]=uint32_t(kIOReturnNoResources);return kIOReturnNoResources;}
@@ -129,6 +157,7 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
         p->state_.detached=1;p->state_.context_offset=smmu_.stateHandle()->context_offset;
         NativeAdrenoVmRegion lower={&p->tables_,&p->arena_,&p->state_};
         p->vm_.keepStreamsOnFailure();
+        p->vm_.setOobHooks(oob_acquire_,oob_release_,oob_cookie_);
         status=p->vm_.attach(smmu_.ioHandle(),&p->config_,smmu_.streamsHandle(),&lower,nullptr,1048576,262144);
         if(status)native_adreno_table_switches[7]=0x30|uint32_t(p->vm_.lastResult().operation)<<8;
         if(!status)p->attached_=true;
@@ -162,6 +191,8 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
 IOReturn NativeAdrenoGpuContext::destroyVm(NativeAdrenoProcessVm *p)
 {
     if(!p || !p->attached_)return kIOReturnBadArgument;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     IOReturn status=kIOReturnSuccess;
     if(p->zero_handle_) {status=p->vm_.unmap(p->zero_handle_);if(!status)p->zero_handle_=0;}
     for(auto &h:p->handles_)if(!status && h) {status=p->vm_.unmap(h);if(status)break;h=0;}
@@ -184,6 +215,8 @@ IOReturn NativeAdrenoGpuContext::observeContext(uint32_t *kit_status,uint32_t ou
 {
     if(!kit_status || !out)return kIOReturnBadArgument;
     if(!ready_)return kIOReturnNotReady;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     NativeAdrenoSmmuContext &smmu=const_cast<NativeAdrenoSmmuContext &>(smmu_);
     ArmSmmu4KProgramResult r{};
     const ArmSmmu4KStatus status=ArmSmmu4KObserveOwnedContext(smmu.ioHandle(),smmu.streamsHandle()->bank,smmu.configHandle(),&r);
@@ -196,6 +229,8 @@ IOReturn NativeAdrenoGpuContext::observeContext(uint32_t *kit_status,uint32_t ou
 IOReturn NativeAdrenoGpuContext::clearFault(uint32_t fsr,uint32_t far[3])
 {
     if(!far || !ready_)return kIOReturnBadArgument;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     const ArmSmmu4KIo *io=smmu_.ioHandle();
     const uint64_t offset=smmu_.stateHandle()->context_offset;
     if(!offset)return kIOReturnNotReady;
@@ -209,6 +244,8 @@ IOReturn NativeAdrenoGpuContext::endFault(uint32_t out[4])
 {
     if(!out || !ready_)return kIOReturnBadArgument;
     out[0]=out[1]=out[2]=out[3]=0;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     const ArmSmmu4KIo *io=smmu_.ioHandle();
     {   /* The global fault status the GPU's faulting access left (sGFSR, write one to clear): cleared with the context's, or every
          * later look at the SMMU reads it. Its last value is kept. */
@@ -235,6 +272,8 @@ IOReturn NativeAdrenoGpuContext::readTtbr0(uint64_t *out) const
 {
     if(!out)return kIOReturnBadArgument;*out=0;
     if(!ready_)return kIOReturnNotReady;
+    GpuCtxOobScope oob(oob_acquire_,oob_release_,oob_cookie_);
+    if(!oob.ok)return kIOReturnIOError;
     NativeAdrenoSmmuContext &smmu=const_cast<NativeAdrenoSmmuContext &>(smmu_);
     const ArmSmmu4KIo *io=smmu.ioHandle();
     const uint64_t offset=smmu.stateHandle()->context_offset;
@@ -256,6 +295,16 @@ IOReturn NativeAdrenoGpuContext::probeBuffer(NativeAdrenoProcessVm *p,uint64_t *
     return kIOReturnSuccess;
 }
 static NativeAdrenoGpuContext *board_gpu_context;
+static bool (*board_oob_acquire)(void *);
+static void (*board_oob_release)(void *);
+static void *board_oob_cookie;
+extern "C" void NativeAdrenoGpuContextSetOobHooks(bool (*acquire)(void *),void (*release)(void *),void *cookie)
+{
+    board_oob_acquire=acquire && release?acquire:nullptr;
+    board_oob_release=acquire && release?release:nullptr;
+    board_oob_cookie=acquire && release?cookie:nullptr;
+    if(board_gpu_context)board_gpu_context->setOobHooks(board_oob_acquire,board_oob_release,board_oob_cookie);
+}
 extern "C" IOReturn NativeAdrenoGpuContextBringup(volatile uint8_t *smmu,size_t bytes,unsigned bank,unsigned asid,
     unsigned slot0,unsigned sid0,unsigned slot1,unsigned sid1,void (*progress)(uint32_t),
     NativeAdrenoGmuContextReport *report)
@@ -267,6 +316,8 @@ extern "C" IOReturn NativeAdrenoGpuContextBringup(volatile uint8_t *smmu,size_t 
     if(ArmSmmu4KBindMmio(&mmio,&io)!=ArmSmmu4KSuccess)return kIOReturnBadArgument;
     board_gpu_context=new NativeAdrenoGpuContext;
     if(!board_gpu_context)return kIOReturnNoMemory;
+    if(board_oob_acquire && board_oob_release)
+        board_gpu_context->setOobHooks(board_oob_acquire,board_oob_release,board_oob_cookie);
     const unsigned slots[2]={slot0,slot1};
     const uint16_t sids[2]={uint16_t(sid0),uint16_t(sid1)};
     return board_gpu_context->bringUp(&io,bank,asid,slots,sids,progress,report);

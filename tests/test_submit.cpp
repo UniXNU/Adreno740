@@ -151,9 +151,9 @@ int main()
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
         CHECK(fixture.cache_calls==cache_calls+1 && mmio[(CB+0x618)/4]==0xffffffffu);
         CHECK(native_adreno_coherence[0]==0);
-        CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==11+4+31);
-        CHECK((ringmem[11]>>16&0x7fu)==0x3f && (ringmem[11]&0x3fffu)==3);
-        CHECK(ringmem[12]==0x800000 && ringmem[13]==0 && ringmem[14]==1024);
+        CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==13+4+31);
+        CHECK((ringmem[13]>>16&0x7fu)==0x3f && (ringmem[13]&0x3fffu)==3);
+        CHECK(ringmem[14]==0x800000 && ringmem[15]==0 && ringmem[16]==1024);
         CHECK(p.object.deviceReferences()==2); /* mapping + job */
         CHECK(p.submit.outstanding()==1 && p.submit.stats().references_held==1);
         CHECK(p.submit.detach()==kIOReturnBusy);
@@ -300,7 +300,7 @@ int main()
         /* Duplicate buffers share one device reference. */
         NativeAdrenoSubmitBuffer twice[2]={{p.handle,0x800000,4096},{p.handle,0x800000,4096}};
         CHECK(p.submit.submit(twice,2,0,&fence)==kIOReturnSuccess);
-        CHECK(p.object.deviceReferences()==2 && cp.regs[0x0807]==11+8+31);
+        CHECK(p.object.deviceReferences()==2 && cp.regs[0x0807]==13+8+31);
         fencemem[1]=1;
         CHECK(p.submit.wait(1,&ringclock,100)==kIOReturnSuccess && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
@@ -746,9 +746,10 @@ int main()
             const uint32_t expected_wptr=(before_wptr+32u)&8191u;
             CHECK(native_adreno_preempt_nudges==nudges0+1 && low.writePointer()==expected_wptr && cp.regs[0x0807]==expected_wptr &&
                   cp.regs[0x08a0]==0x341u);
-            /* Re-bracketed 32-word yield: THREAD_CONTROL(BR|SYNC), PSEUDO_REG, SET_AMBLE, THREAD_CONTROL(BOTH), MARKER(1/0x101/0x100), YIELD. */
-            CHECK(lowmem[(before_wptr+27)&8191]==0x706b0004u && lowmem[(before_wptr+28)&8191]==0u &&
-                  lowmem[(before_wptr+29)&8191]==0u && lowmem[(before_wptr+30)&8191]==1u && lowmem[(before_wptr+31)&8191]==0u);
+            /* Re-bracketed 32-word yield: THREAD_CONTROL(BR|SYNC), PSEUDO_REG, SET_AMBLE, THREAD_CONTROL(BOTH), MARKER(1, 0x101), YIELD, MARKER(0x100). */
+            CHECK(lowmem[(before_wptr+25)&8191]==0x706b0004u && lowmem[(before_wptr+26)&8191]==0u &&
+                  lowmem[(before_wptr+27)&8191]==0u && lowmem[(before_wptr+28)&8191]==1u && lowmem[(before_wptr+29)&8191]==0u &&
+                  ((lowmem[(before_wptr+30)&8191]>>16)&0x7fu)==0x65u && lowmem[(before_wptr+31)&8191]==0x100u);
             cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.submit.deadReason()==0 && p.ring.current());
         }
         /* 4. Idle-stuck ring 1 -> ring 0 Subcase B: ring-1 job queued mid-switch -> deferred WPTR flushed without extra yield. */
@@ -1289,6 +1290,222 @@ int main()
             CHECK(p.submit.detach()==kIOReturnSuccess);
             std::puts("PASS bounded snapshot scan enforces 50 ms wall-clock deadline on slow DRAM reads");
         }
+    }
+    /* SM8550 IFPC + Ring 1 preemption: single OOB window, Ring 0 pseudo-reg restore before 0 -> 1,
+     * idle 1 -> 0 return releasing OOB, zero-leak timeout/dead/reset, and forgetVm() preemption serialization. */
+    {
+        struct OobTracker {
+            int depth=0;
+            unsigned acquires=0,releases=0;
+            bool fail_acquire=false,auto_r0_rptr=true;
+            uint32_t seed_wptr_seen=0;
+            bool saw_seed_before_stop=false;
+        };
+        static OobTracker oob;
+        auto oobAcq=[](void *ck) -> bool {
+            auto &t=*static_cast<OobTracker *>(ck);
+            if(t.fail_acquire)return false;
+            ++t.depth;++t.acquires;return true;
+        };
+        auto oobRel=[](void *ck) {
+            auto &t=*static_cast<OobTracker *>(ck);
+            CHECK(t.depth>0);
+            --t.depth;++t.releases;
+        };
+        auto oobRingWrite=[](void *cookie,uint32_t reg,uint32_t value) -> int {
+            const int rc=cwrite(cookie,reg,value);
+            if(!rc && reg==0x0807 && oob.auto_r0_rptr) {
+                fencemem[0]=value;
+                if(oob.depth>0)oob.seed_wptr_seen=value;
+            }
+            if(!rc && reg==0x08a0 && (value&1u)) {
+                CHECK(oob.depth==1);
+                if(oob.seed_wptr_seen!=0)oob.saw_seed_before_stop=true;
+            }
+            return rc;
+        };
+        /* Case 1: Idle Ring 0 -> Ring 1 submit -> OOB held + Ring 0 pseudo-regs restored BEFORE STOP=1 ->
+         * Ring 1 runs with OOB held -> Ring 1 drains -> automatic 1 -> 0 idle return -> OOB released (0 leaks). */
+        {
+            oob=OobTracker{};
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            NativeAdrenoRingIo oob_rio{&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr};
+            CHECK(p.ring.detach()==kIOReturnSuccess);
+            CHECK(p.ring.attach(&oob_rio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(low.attachSecondary(&ringio,&ringcache,lowmem,sizeof(lowmem),0x200000,lowfence,sizeof(lowfence),0x208000)==kIOReturnSuccess);
+            CHECK(p.ring.setPreempt(0x300000,0x400000,0x108008)==kIOReturnSuccess &&
+                  low.setPreempt(0x500000,0x600000,0x208008)==kIOReturnSuccess);
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io={&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr,&oob,oobAcq,oobRel};
+            setup.pages={{0x300000,0x500000},{0x400000,0x600000},{rec[0],rec[1]},{info[0],info[1]}};
+            setup.now=cnow;setup.clock=&cp;setup.mode=2;
+            CHECK(p.submit.setPreemption(&p.ring,&low,setup,true)==kIOReturnSuccess);
+            CHECK(oob.depth==0 && oob.acquires==1 && oob.releases==1);   /* attach balanced */
+            oob.acquires=0;oob.releases=0;
+            auto writeTbl=[](void *,uint64_t)->IOReturn{return kIOReturnSuccess;};
+            CHECK(p.submit.setTableSwitching(2,writeTbl,nullptr)==kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0;
+            const uint32_t r0_before=p.ring.writePointer();
+            clock_us=100;
+            p.submit.nextPriority(1);
+            CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==kIOReturnSuccess);
+            /* Ring 0 emitted 32-word pseudo-reg restore packet BEFORE STOP=1, all under ONE OOB ref! */
+            CHECK(oob.depth==1 && oob.acquires==1 && oob.releases==0 && oob.saw_seed_before_stop);
+            CHECK(p.ring.writePointer()==((r0_before+32u)&8191u) && (cp.regs[0x08a0]&1u));
+            CHECK(((ringmem[(r0_before+6)&8191]>>16)&0x7fu)==0x56u && ((ringmem[(r0_before+19)&8191]>>16)&0x7fu)==0x55u);
+            CHECK(((ringmem[(r0_before+25)&8191]>>16)&0x7fu)==0x6bu && ((ringmem[(r0_before+30)&8191]>>16)&0x7fu)==0x65u &&
+                  ringmem[(r0_before+31)&8191]==0x100u);
+            /* 0 -> 1 completes: OOB MUST STAY HELD during Ring 1 residency! */
+            cp.regs[0x08a0]=0x340;
+            CHECK(p.submit.preemptIrq());
+            CHECK(oob.depth==1 && oob.acquires==1 && oob.releases==0 && low.current());
+            /* Ring 1 job finishes -> wait() triggers automatic idle 1 -> 0 return under SAME OOB ref! */
+            lowfence[0]=low.writePointer();lowfence[1]=lf;
+            CHECK(p.submit.wait(lf,&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
+            CHECK((cp.regs[0x08a0]&1u) && oob.depth==1 && oob.acquires==1 && oob.releases==0);
+            /* 1 -> 0 completes -> back on Ring 0 -> OOB releases cleanly to 0! */
+            cp.regs[0x08a0]=0x340;
+            CHECK(p.submit.preemptIrq());
+            CHECK(oob.depth==0 && oob.acquires==1 && oob.releases==1 && p.ring.current());
+            CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0);
+        }
+        /* Case 2: Switch timeout / dead AND restorePreemptState failure NEVER leak OOB! */
+        {
+            oob=OobTracker{};oob.auto_r0_rptr=false;   /* RPTR never advances -> restorePreemptState times out */
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            NativeAdrenoRingIo oob_rio{&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr};
+            CHECK(p.ring.detach()==kIOReturnSuccess);
+            CHECK(p.ring.attach(&oob_rio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(low.attachSecondary(&ringio,&ringcache,lowmem,sizeof(lowmem),0x200000,lowfence,sizeof(lowfence),0x208008)==kIOReturnSuccess);
+            CHECK(p.ring.setPreempt(0x300000,0x400000,0x108008)==kIOReturnSuccess &&
+                  low.setPreempt(0x500000,0x600000,0x208008)==kIOReturnSuccess);
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io={&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr,&oob,oobAcq,oobRel};
+            setup.pages={{0x300000,0x500000},{0x400000,0x600000},{rec[0],rec[1]},{info[0],info[1]}};
+            setup.now=cnow;setup.clock=&cp;setup.mode=2;
+            CHECK(p.submit.setPreemption(&p.ring,&low,setup,true)==kIOReturnSuccess);
+            auto writeTbl=[](void *,uint64_t)->IOReturn{return kIOReturnSuccess;};
+            CHECK(p.submit.setTableSwitching(2,writeTbl,nullptr)==kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0;
+            clock_us=100;
+            p.submit.nextPriority(1);
+            CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==kIOReturnSuccess);
+            CHECK(p.submit.deadReason()==1 && oob.depth==0 && oob.acquires==oob.releases);
+            lowfence[1]=lf;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0 && oob.acquires==oob.releases);
+        }
+        {
+            oob=OobTracker{};
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            NativeAdrenoRingIo oob_rio{&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr};
+            CHECK(p.ring.detach()==kIOReturnSuccess);
+            CHECK(p.ring.attach(&oob_rio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(low.attachSecondary(&ringio,&ringcache,lowmem,sizeof(lowmem),0x200000,lowfence,sizeof(lowfence),0x208000)==kIOReturnSuccess);
+            CHECK(p.ring.setPreempt(0x300000,0x400000,0x108008)==kIOReturnSuccess &&
+                  low.setPreempt(0x500000,0x600000,0x208008)==kIOReturnSuccess);
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io={&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr,&oob,oobAcq,oobRel};
+            setup.pages={{0x300000,0x500000},{0x400000,0x600000},{rec[0],rec[1]},{info[0],info[1]}};
+            setup.now=cnow;setup.clock=&cp;setup.mode=2;
+            CHECK(p.submit.setPreemption(&p.ring,&low,setup,true)==kIOReturnSuccess);
+            auto writeTbl=[](void *,uint64_t)->IOReturn{return kIOReturnSuccess;};
+            CHECK(p.submit.setTableSwitching(2,writeTbl,nullptr)==kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0;
+            clock_us=100;
+            p.submit.nextPriority(1);
+            CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==kIOReturnSuccess);
+            CHECK(oob.depth==1);
+            /* Switch never finishes -> times out at >1 s -> deadReason==2 releases OOB to 0 immediately! */
+            clock_us+=1100000;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.submit.deadReason()==2 && oob.depth==0 && oob.acquires==oob.releases);
+            /* Recovery restart also preserves exact 0 OOB balance (no double-release!). */
+            NativeAdrenoRecovery recOut{};
+            auto restartFn=[](void *,NativeAdrenoRing *r,uint32_t c)->IOReturn{return r->restart(c);};
+            CHECK(p.submit.recover(restartFn,nullptr,&ringclock,&recOut,0)==kIOReturnSuccess);
+            CHECK(oob.depth==0 && oob.acquires==oob.releases);
+            fencemem[1]=lf;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0 && oob.acquires==oob.releases);
+        }
+        /* Case 3: forgetVm() waits for preempt_.inFlight() before writing TTBR0 and refuses on stuck switch. */
+        {
+            oob=OobTracker{};
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            /* Create a second VM with its own ASID/root on the same SMMU context bank. */
+            NativeAdrenoTablePages pTables;ArmSmmu4KLiveArena pArena{};ArmSmmu4KLiveState pState{};ArmSmmu4KLiveVisibility pVis{};
+            CHECK(NativeAdrenoPrepareSmmuMemory(&pTables,32,40,0x800000,65536,0,16,&pArena,&pState,&pVis)==kIOReturnSuccess);
+            ArmSmmu4KContextConfig pCfg=context;
+            pCfg.lower=&pArena.config;pCfg.lower_tables=&pState.tables;pCfg.asid=42;pCfg.ttbr0_switched=1;
+            pState.detached=1;pState.context_offset=CB;
+            NativeAdrenoVm procVm;procVm.keepStreamsOnFailure();
+            NativeAdrenoVmRegion pLower{&pTables,&pArena,&pState};
+            CHECK(procVm.attach(&smmuio,&pCfg,&streams,&pLower,nullptr,64,1000)==kIOReturnSuccess);
+            uint64_t procHandle=0;
+            CHECK(procVm.map(&p.object,0,0x800000,ArmSmmu4KRead,0,2,&procHandle)==kIOReturnSuccess);
+            context.ttbr0_switched=1;
+
+            NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            NativeAdrenoRingIo oob_rio{&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr};
+            CHECK(p.ring.detach()==kIOReturnSuccess);
+            CHECK(p.ring.attach(&oob_rio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(low.attachSecondary(&ringio,&ringcache,lowmem,sizeof(lowmem),0x200000,lowfence,sizeof(lowfence),0x208000)==kIOReturnSuccess);
+            CHECK(p.ring.setPreempt(0x300000,0x400000,0x108008)==kIOReturnSuccess &&
+                  low.setPreempt(0x500000,0x600000,0x208008)==kIOReturnSuccess);
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io={&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr,&oob,oobAcq,oobRel};
+            setup.pages={{0x300000,0x500000},{0x400000,0x600000},{rec[0],rec[1]},{info[0],info[1]}};
+            setup.now=cnow;setup.clock=&cp;setup.mode=2;
+            CHECK(p.submit.setPreemption(&p.ring,&low,setup,true)==kIOReturnSuccess);
+
+            struct TblSpy { unsigned calls=0; uint64_t last=0; bool saw_inflight=false; NativeAdrenoSubmit *sub=nullptr; };
+            static TblSpy spy; spy={0,0,false,&p.submit};
+            auto writeTbl=[](void *ck,uint64_t ttbr0) -> IOReturn {
+                auto &s=*static_cast<TblSpy *>(ck);
+                ++s.calls;s.last=ttbr0;
+                NativeAdrenoPreemptStats st{};uint32_t loaded=0,cntl=0;bool inflight=false;
+                CHECK(s.sub->preemptStats(&st,&loaded,&inflight,&cntl));
+                if(inflight)s.saw_inflight=true;
+                return kIOReturnSuccess;
+            };
+            CHECK(p.submit.setTableSwitching(2,writeTbl,&spy)==kIOReturnSuccess);
+            NativeAdrenoSubmitBuffer buffer{procHandle,0x800000,4096};uint32_t lf=0;
+            clock_us=100;
+            p.submit.nextPriority(1);
+            CHECK(p.submit.submit(&procVm,&buffer,1,7,&lf,&ringclock)==kIOReturnSuccess);
+            cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
+            /* Ring 1 completes procVm job -> retireCompleted triggers idle 1 -> 0 switch (inFlight==true, outstanding==0)! */
+            lowfence[0]=low.writePointer();lowfence[1]=lf;
+            lowfence[32]=(uint32_t)procVm.ttbr0();lowfence[33]=(uint32_t)(procVm.ttbr0()>>32);
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0);
+            CHECK(cp.regs[0x08a0]&1u);
+
+            /* Subcase 3a: Stuck in-flight preemption causes forgetVm() to timeout WITHOUT touching TTBR0! */
+            const NativeAdrenoRingClock stuckClk{&cp,cnow,[](void *) -> int { clock_us+=10; return 0; }};
+            CHECK(p.submit.forgetVm(&procVm,&stuckClk,30)==kIOReturnTimeout);
+            CHECK(spy.calls==0);
+
+            /* Subcase 3b: Preemption completes during forgetVm() wait -> writeTbl runs ONLY AFTER !inFlight(), and smmu_cpu[] is refreshed! */
+            static unsigned ticks=0; ticks=0;
+            const NativeAdrenoRingClock drainClk{&cp,cnow,[](void *) -> int {
+                clock_us+=10;
+                if(++ticks==2)cp.regs[0x08a0]=0x340;
+                return 0;
+            }};
+            CHECK(p.submit.forgetVm(&procVm,&drainClk,1000)==kIOReturnSuccess);
+            CHECK(ticks>=2 && spy.calls==1 && !spy.saw_inflight && spy.last==p.vm.ttbr0());
+            CHECK(oob.depth==0 && oob.acquires==oob.releases);
+            /* Verify smmu_cpu[0] and smmu_cpu[1] now carry default TTBR0, not procVm's freed TTBR0. */
+            uint64_t smmu0=0,smmu1=0;
+            std::memcpy(&smmu0,info[0]+8,8);std::memcpy(&smmu1,info[1]+8,8);
+            CHECK(smmu0==p.vm.ttbr0() && smmu1==p.vm.ttbr0());
+
+            CHECK(procVm.unmap(procHandle)==kIOReturnSuccess && procVm.detach()==kIOReturnSuccess && pTables.release()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+        }
+        std::puts("PASS SM8550 IFPC single OOB window, Ring 0 pseudo-reg restore, idle 1->0 return, zero-leak error/timeout, and forgetVm preemption serialization");
     }
     std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
 }
