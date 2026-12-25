@@ -22,6 +22,23 @@ enum NativeAdrenoScanoutPageProof : unsigned {
     NativeAdrenoScanoutCached = 4,
 };
 
+#ifndef NATIVE_ADRENO_DISPLAY_WAKE_INFO_DEFINED
+#define NATIVE_ADRENO_DISPLAY_WAKE_INFO_DEFINED
+enum {
+    NATIVE_ADRENO_DISP_WAKE_NONE      = 0u,
+    NATIVE_ADRENO_DISP_WAKE_ACTIVE    = 1u,
+    NATIVE_ADRENO_DISP_WAKE_READY     = 2u,
+    NATIVE_ADRENO_DISP_WAKE_CANCEL    = 3u,
+    NATIVE_ADRENO_DISP_WAKE_CONTENDED = 4u,
+};
+
+struct NativeAdrenoDisplayWakeInfo {
+    uint64_t done_abs;
+    uint32_t gen;
+    uint32_t state;
+};
+#endif
+
 #if defined(__cplusplus)
 namespace native_adreno_scanout {
 
@@ -121,12 +138,135 @@ NativeAdrenoScanoutPageProof checkSurfacePages(const NativeAdrenoScanoutSurface 
     return different ? NativeAdrenoScanoutDifferentExtent : NativeAdrenoScanoutDisjoint;
 }
 
+struct ScanoutWaitState {
+    uint64_t startAbs = 0u;
+    uint64_t baseLimitAbs = 0u;
+    uint64_t maxLimitAbs = 0u;
+    uint64_t postWakeGraceAbs = 0u;
+    uint64_t sliceAbs = 0u;
+    uint32_t initialGen = 0u;
+    bool initialized = false;
+    bool sawActive = false;
+    bool cancelSeen = false;
+    uint32_t cancelGen = 0u;
+    uint64_t cancelSeenAbs = 0u;
+    bool hasReadySeen = false;
+    uint64_t readySeenAbs = 0u;
+    bool hasLastValid = false;
+    NativeAdrenoDisplayWakeInfo lastValid{};
+
+    static uint64_t addSat(uint64_t a, uint64_t b) {
+        return UINT64_MAX - a < b ? UINT64_MAX : (a + b);
+    }
+
+    void init(uint64_t nowAbs, const struct NativeAdrenoDisplayWakeInfo &info,
+              uint64_t baseAbs, uint64_t graceAbs, uint64_t maxAbs, uint64_t oneSliceAbs) {
+        startAbs = nowAbs;
+        baseLimitAbs = addSat(nowAbs, baseAbs);
+        maxLimitAbs = addSat(nowAbs, maxAbs);
+        postWakeGraceAbs = graceAbs;
+        sliceAbs = oneSliceAbs;
+        initialized = true;
+        sawActive = false;
+        cancelSeen = false;
+        cancelGen = 0u;
+        cancelSeenAbs = 0u;
+        hasReadySeen = false;
+        readySeenAbs = 0u;
+        hasLastValid = false;
+        lastValid = {};
+        if (info.state != NATIVE_ADRENO_DISP_WAKE_CONTENDED) {
+            initialGen = info.gen;
+            hasLastValid = true;
+            lastValid = info;
+            sawActive = (info.state == NATIVE_ADRENO_DISP_WAKE_ACTIVE);
+            if (info.state == NATIVE_ADRENO_DISP_WAKE_CANCEL) {
+                cancelSeen = true;
+                cancelGen = info.gen;
+                cancelSeenAbs = nowAbs;
+            }
+        }
+    }
+
+    uint64_t nextDeadlineAbs(uint64_t nowAbs, const struct NativeAdrenoDisplayWakeInfo &rawInfo, bool *sawWakeOut) {
+        NativeAdrenoDisplayWakeInfo info = rawInfo;
+        if (info.state == NATIVE_ADRENO_DISP_WAKE_CONTENDED) {
+            /* Transient seqlock contention preserves last validated state (still capped by maxLimitAbs). */
+            if (hasLastValid) info = lastValid;
+            else info = {0u, 0u, NATIVE_ADRENO_DISP_WAKE_NONE};
+        } else {
+            hasLastValid = true;
+            lastValid = info;
+        }
+        uint64_t limitAbs = baseLimitAbs;
+        if (info.state == NATIVE_ADRENO_DISP_WAKE_CANCEL) {
+            if (rawInfo.state != NATIVE_ADRENO_DISP_WAKE_CONTENDED &&
+                (!cancelSeen || info.gen != cancelGen || nowAbs > cancelSeenAbs)) {
+                cancelSeen = true;
+                cancelGen = info.gen;
+                cancelSeenAbs = nowAbs;
+            }
+            hasReadySeen = false;
+            readySeenAbs = 0u;
+            limitAbs = baseLimitAbs;
+        } else if (info.state == NATIVE_ADRENO_DISP_WAKE_ACTIVE) {
+            cancelSeen = false;
+            cancelGen = 0u;
+            cancelSeenAbs = 0u;
+            sawActive = true;
+            hasReadySeen = false;
+            readySeenAbs = 0u;
+            limitAbs = maxLimitAbs;
+        } else if (info.state == NATIVE_ADRENO_DISP_WAKE_READY) {
+            bool wakeCompleted = false;
+            if (cancelSeen) {
+                /* Accept a wake that demonstrably completed after the observed cancellation. */
+                wakeCompleted = (info.done_abs > cancelSeenAbs);
+                if (wakeCompleted) {
+                    cancelSeen = false;
+                    cancelGen = 0u;
+                    cancelSeenAbs = 0u;
+                }
+            } else {
+                wakeCompleted = (sawActive || info.gen != initialGen || info.done_abs > startAbs);
+            }
+            if (wakeCompleted) {
+                sawActive = true;
+                uint64_t graceBase = 0u;
+                if (info.done_abs != 0u) {
+                    graceBase = info.done_abs <= nowAbs ? info.done_abs : nowAbs;
+                } else {
+                    if (!hasReadySeen) {
+                        hasReadySeen = true;
+                        readySeenAbs = nowAbs;
+                    }
+                    graceBase = readySeenAbs;
+                }
+                const uint64_t rawGrace = addSat(graceBase, postWakeGraceAbs);
+                const uint64_t cappedGrace = rawGrace < maxLimitAbs ? rawGrace : maxLimitAbs;
+                limitAbs = cappedGrace > baseLimitAbs ? cappedGrace : baseLimitAbs;
+            }
+        } else {
+            /* NONE without confirmed READY grants no extra post-wake grace. */
+            hasReadySeen = false;
+            readySeenAbs = 0u;
+            limitAbs = baseLimitAbs;
+        }
+        if (sawWakeOut) *sawWakeOut = sawActive && !cancelSeen;
+        if (nowAbs >= limitAbs) return 0u;
+        const uint64_t sliceLimit = addSat(nowAbs, sliceAbs);
+        return sliceLimit < limitAbs ? sliceLimit : limitAbs;
+    }
+};
+
 } /* namespace native_adreno_scanout */
 extern "C" {
 #endif
 
 /* Weak consumer-side hooks (overridden by GopFramebuffer / DPU driver when present). */
 bool native_adreno_scanout_busy(uint64_t first_pa) __attribute__((weak));
+/* Strong provider declaration (weak fallback lives only in NativeAdrenoUserClient.cpp). */
+bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out);
 unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *out, unsigned capacity) __attribute__((weak));
 const uint64_t *native_adreno_scanout_leaves(uint32_t iova) __attribute__((weak));
 bool native_adreno_dpu_ubwc_ready(void) __attribute__((weak));
