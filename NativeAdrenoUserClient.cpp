@@ -8,6 +8,14 @@
 /* Weak defaults for optional display/DPU consumer hooks (overridden by GopFramebuffer / board DPU driver). */
 extern "C" {
 __attribute__((weak)) bool native_adreno_scanout_busy(uint64_t) { return false; }
+__attribute__((weak)) bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out) {
+    if (out) {
+        out->done_abs = 0u;
+        out->gen = 0u;
+        out->state = NATIVE_ADRENO_DISP_WAKE_NONE;
+    }
+    return false;
+}
 __attribute__((weak)) unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *, unsigned) { return 0; }
 __attribute__((weak)) const uint64_t *native_adreno_scanout_leaves(uint32_t) { return nullptr; }
 __attribute__((weak)) bool native_adreno_dpu_ubwc_ready(void) { return false; }
