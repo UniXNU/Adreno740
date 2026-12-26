@@ -2013,7 +2013,18 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
         Job *job=find(next);
         NativeAdrenoVm *vm=job && job->vm?job->vm:vm_;
         const bool run=job && !vm->unusable() && job->word_count;
-        status=useVm(vm,clock);
+        if (table_mode_ == 1 && vm != table_vm_) {
+            /* All replay runs on ring 0. The job list still holds fences not yet reissued,
+             * so prove the hardware ring idle before writing the client's TTBR0. */
+            status = ring(0)->idle(clock, 2000000);
+            if (!status) status = write_table_(table_cookie_, vm->ttbr0());
+            if (!status) {
+                table_vm_ = vm;
+                native_adreno_table_switches[1] = native_adreno_table_switches[1] + 1;
+            }
+        } else {
+            status = useVm(vm, clock);
+        }
         if(status) {native_adreno_recover_trace[0]=5;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
         ring(0)->useContext(job?job->context:0);
         uint32_t value=0;
