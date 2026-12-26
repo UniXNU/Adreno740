@@ -15,6 +15,7 @@ extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_find[14];
 extern volatile uint32_t native_adreno_stall_fault[32];
 extern volatile uint32_t native_adreno_switch_timeouts;
+extern volatile uint32_t native_adreno_recover_trace[4];
 }
 static bool test_boot_aging_set=false;
 static uint32_t test_boot_aging_val=0;
@@ -389,6 +390,59 @@ int main()
         CHECK(p.submit.recover([](void *,NativeAdrenoRing *,uint32_t)->IOReturn {return kIOReturnIOError;},nullptr,&ringclock,&result)==kIOReturnIOError);
         CHECK(p.submit.poisoned());
     }
+    /* Mode 1: the restart installs the kernel table. The next job in a client VM
+     * still holds its BO, but its old fence has not been issued on the reset ring. */
+    for (bool busy : {false, true}) {
+        Path p;
+        CHECK(exposed(p) == kIOReturnSuccess);
+        Path client;
+        CHECK(NativeAdrenoPrepareSmmuMemory(&client.tables,32,40,0x800000,65536,0,16,
+            &client.arena,&client.state,&client.visibility) == kIOReturnSuccess);
+        ArmSmmu4KContextConfig config = context;
+        config.lower = &client.arena.config;
+        config.lower_tables = &client.state.tables;
+        config.asid = 16;
+        config.ttbr0_switched = 1;
+        client.state.detached = 1;
+        client.state.context_offset = p.state.context_offset;
+        NativeAdrenoVmRegion lower{&client.tables,&client.arena,&client.state};
+        CHECK(client.vm.attach(&smmuio,&config,&streams,&lower,nullptr,32,1000) == kIOReturnSuccess);
+        CHECK(client.vm.map(&p.object,0,0x800000,3,0,2,&client.handle) == kIOReturnSuccess);
+        std::vector<uint64_t> tables;
+        auto write = [](void *cookie, uint64_t ttbr0) -> IOReturn {
+            static_cast<std::vector<uint64_t> *>(cookie)->push_back(ttbr0);
+            return kIOReturnSuccess;
+        };
+        CHECK(p.submit.setTableSwitching(1,write,&tables) == kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{client.handle,0x800000,4096};
+        uint32_t fence = 0;
+        CHECK(p.submit.submit(&client.vm,&buffer,1,0,&fence,&ringclock) == kIOReturnSuccess && fence == 1);
+        CHECK(p.submit.submit(&client.vm,&buffer,1,0,&fence,&ringclock) == kIOReturnSuccess && fence == 2);
+        auto restart = [](void *cookie, NativeAdrenoRing *ring, uint32_t completed) -> IOReturn {
+            cp.regs[0x0210] = *static_cast<bool *>(cookie) ? 1u << 23 : 0;
+            return ring->restart(completed);
+        };
+        NativeAdrenoRingClock clock{&cp,[](void *) -> uint64_t { return clock_us += 100000; },cidle};
+        NativeAdrenoRecovery result{};
+        const IOReturn recovered = p.submit.recover(restart,&busy,&clock,&result);
+        CHECK(result.fence == 1 && tables.size() >= 2);
+        CHECK(tables[0] == client.vm.ttbr0() && tables[1] == p.vm.ttbr0());
+        if (busy) {
+            CHECK(recovered == kIOReturnIOError && p.submit.poisoned());
+            CHECK(native_adreno_recover_trace[0] == 5 && native_adreno_recover_trace[1] == kIOReturnTimeout);
+            CHECK(result.replayed == 0 && tables.size() == 2);
+        } else {
+            CHECK(recovered == kIOReturnSuccess && !p.submit.poisoned());
+            CHECK(result.replayed == 1 && tables.size() == 3 && tables[2] == client.vm.ttbr0());
+            CHECK(p.submit.outstanding() == 1 && p.ring.lastSubmitted() == 2);
+            fencemem[1] = 2;
+            CHECK(p.submit.wait(2,&ringclock,0) == kIOReturnSuccess);
+            CHECK(p.submit.submit(&client.vm,&buffer,1,0,&fence,&ringclock) == kIOReturnSuccess && fence == 3);
+            fencemem[1] = 3;
+            CHECK(p.submit.wait(3,&ringclock,0) == kIOReturnSuccess && !p.submit.outstanding());
+        }
+    }
+    std::puts("PASS CPU table recovery replays pending client work and refuses to switch a busy ring");
     /* The BV thread's progress counts as the CP's: with concurrent binning BR waits for the visibility pass, so BR's own words stand
      * still while BV's dwords left go down. Three such checks are progress; with BV still too the fence is hung. */
     {
