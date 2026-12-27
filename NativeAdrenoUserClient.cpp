@@ -8,12 +8,25 @@
 /* Weak defaults for optional display/DPU consumer hooks (overridden by GopFramebuffer / board DPU driver). */
 extern "C" {
 __attribute__((weak)) bool native_adreno_scanout_busy(uint64_t) { return false; }
+__attribute__((weak)) bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out) {
+    if (out) {
+        out->done_abs = 0u;
+        out->gen = 0u;
+        out->state = NATIVE_ADRENO_DISP_WAKE_NONE;
+    }
+    return false;
+}
 __attribute__((weak)) unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *, unsigned) { return 0; }
 __attribute__((weak)) const uint64_t *native_adreno_scanout_leaves(uint32_t) { return nullptr; }
 __attribute__((weak)) bool native_adreno_dpu_ubwc_ready(void) { return false; }
 __attribute__((weak)) bool native_adreno_is_dpu_scanout_surface(uint64_t) { return false; }
 __attribute__((weak)) bool native_adreno_note_ubwc_surface(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
 __attribute__((weak)) bool native_adreno_note_ubwc_companion(uint64_t, void *, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+__attribute__((weak)) bool native_adreno_ubwc_companion_state_ready(void) { return false; }
+__attribute__((weak)) bool native_adreno_note_ubwc_companion_pending_owned(uint64_t, uint64_t, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t) { return false; }
+__attribute__((weak)) bool native_adreno_commit_ubwc_companion_owned(uint64_t, uint64_t, void *, uint64_t) { return false; }
+__attribute__((weak)) bool native_adreno_invalidate_ubwc_companion_owned(uint64_t, uint64_t, void *, uint64_t) { return false; }
+__attribute__((weak)) bool native_adreno_ubwc_companion_ready(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
 __attribute__((weak)) void native_adreno_clear_ubwc_surface(uint64_t) {}
 __attribute__((weak)) void native_adreno_clear_ubwc_by_companion(void *) {}
 __attribute__((weak)) void native_adreno_clear_ubwc_by_anchor(uint64_t) {}
@@ -100,6 +113,8 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
     entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;
+    entry.ubwc_comp_handle=0;entry.ubwc_comp_desc=nullptr;entry.ubwc_comp_gen=0;
+    entry.ubwc_anchor_handle=0;entry.ubwc_anchor_pa=0;
 }
 /* A free entry, with room in the handle index for it to be published; null without memory. */
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
@@ -177,6 +192,9 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
     /* Each client is a new GPU context for the CP (useContext before each submission). */
     static uint32_t contexts;
     do context_=__atomic_add_fetch(&contexts,1,__ATOMIC_RELAXED); while(!context_);
+    /* Monotonic non-zero owner ID binding explicit UBWC companion transactions to this client. */
+    static uint64_t next_owner_id;
+    do client_owner_id_=__atomic_add_fetch(&next_owner_id,1u,__ATOMIC_RELAXED); while(!client_owner_id_);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::setScope(uint64_t queue_base,uint64_t window_start,uint64_t window_bytes)
@@ -204,6 +222,7 @@ IOReturn NativeAdrenoUserClient::close()
     if(queues_)IODeleteData(queues_,Queue,queue_capacity_);
     queues_=nullptr;queue_capacity_=0;
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;
+    client_owner_id_=0;
     open_=false;vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
@@ -236,6 +255,56 @@ uint32_t NativeAdrenoUserClient::mappingLeases(uint32_t token) const
     const Entry &entry=at(token-1);
     return entry.used && entry.token==token?entry.mapping_leases:0;
 }
+static bool ubwcCompanionStateSupported()
+{
+    /* Protocol support is reported independently of live native_adreno_dpu_ubwc_ready() so older
+     * DPU backends cannot falsely advertise bit 4096 and shutdown still permits "UBWI" cleanup. */
+    return native_adreno_ubwc_companion_state_ready();
+}
+bool NativeAdrenoUserClient::anchorAliasPaired(const Entry *self, uint64_t anchor_pa) const
+{
+    /* Another live handle of this client that imports the same anchor PA and already holds an explicit companion pair:
+     * the registry keys entries by (owner, anchor PA), so a second alias would silently displace the first one's pair. */
+    if(!anchor_pa)return false;
+    for(size_t index=0;index<entry_count_;++index) {
+        const Entry &other=at(index);
+        if(!other.used || &other==self || !other.imported || !other.ubwc_comp_handle)continue;
+        if(!other.memory.spans() || !other.memory.spanCount())continue;
+        if(other.memory.spans()[0].physical==anchor_pa)return true;
+    }
+    return false;
+}
+bool NativeAdrenoUserClient::clearUbwcCompanionPair(Entry &anchor, bool invalidate_registry)
+{
+    const uint64_t anchorPa = (anchor.imported && anchor.memory.spans() && anchor.memory.spanCount())
+        ? anchor.memory.spans()[0].physical : 0u;
+    const uint64_t compHandle = anchor.ubwc_comp_handle;
+    void *const compDesc = anchor.ubwc_comp_desc;
+    const uint64_t compGen = anchor.ubwc_comp_gen;
+    bool invalidated = false;
+    if (invalidate_registry && client_owner_id_ && anchorPa && compDesc && compGen) {
+        invalidated = native_adreno_invalidate_ubwc_companion_owned(
+            client_owner_id_, anchorPa, compDesc, compGen);
+    }
+    if (compHandle) {
+        Entry *comp = find(compHandle);
+        if (comp && comp->ubwc_anchor_handle == anchor.handle &&
+            comp->metadata_bytes == 12u && memcmp(comp->metadata, "UBWP", 4) == 0) {
+            uint64_t storedGen = 0;
+            memcpy(&storedGen, comp->metadata + 4, sizeof(storedGen));
+            if (storedGen == compGen) {
+                memset(comp->metadata, 0, sizeof(comp->metadata));
+                comp->metadata_bytes = 0u;
+                comp->ubwc_anchor_handle = 0;
+                comp->ubwc_anchor_pa = 0;
+            }
+        }
+    }
+    anchor.ubwc_comp_handle = 0;
+    anchor.ubwc_comp_desc = nullptr;
+    anchor.ubwc_comp_gen = 0;
+    return invalidated;
+}
 IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
 {
     if(!params)return kIOReturnBadArgument;
@@ -249,7 +318,9 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         NativeAdrenoParamsSubmitManifestFlex |
         (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|
         (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
-        NativeAdrenoParamsImportUncachedProbe;
+        NativeAdrenoParamsImportUncachedProbe |
+        NativeAdrenoParamsScanoutCancelReturn |
+        (ubwcCompanionStateSupported()?NativeAdrenoParamsUbwcCompanionState:0u);
     params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
@@ -426,12 +497,41 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         if(entry->memory.imported())submit_->trackImportedSurfaceUnmap(&entry->memory);
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
-    if(entry->imported && entry->metadata_bytes==20u &&
-       memcmp(entry->metadata,"UBW4",4)==0 && entry->memory.spanCount()) {
-        native_adreno_clear_ubwc_surface(entry->memory.spans()[0].physical);
-    } else if(entry->imported && entry->metadata_bytes==4u &&
-       memcmp(entry->metadata,"UBWC",4)==0 && entry->memory.importedDescriptor()) {
-        native_adreno_clear_ubwc_by_companion(entry->memory.importedDescriptor());
+    if(entry->imported && entry->memory.spanCount()) {
+        const uint64_t pa=entry->memory.spans()[0].physical;
+        if(entry->ubwc_comp_handle || entry->ubwc_comp_gen) {
+            (void)clearUbwcCompanionPair(*entry,true);
+        }
+        if(entry->metadata_bytes==20u && memcmp(entry->metadata,"UBW4",4)==0) {
+            native_adreno_clear_ubwc_surface(pa);
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+        } else if(entry->metadata_bytes==12u && memcmp(entry->metadata,"UBWP",4)==0) {
+            bool invalidated=false;
+            if(entry->ubwc_anchor_handle) {
+                Entry *anchor=find(entry->ubwc_anchor_handle);
+                if(anchor && anchor->ubwc_comp_handle==entry->handle &&
+                   anchor->ubwc_comp_desc==entry->memory.importedDescriptor()) {
+                    invalidated=clearUbwcCompanionPair(*anchor,true);
+                }
+            }
+            /* Releasing this companion's memory: drop any registry entry still retaining its descriptor. The descriptor
+             * is this import's own IOMemoryDescriptor (created per BoImport), so only this client's registrations can
+             * reference it; this exact-pointer removal can never reach another client's anchor or companion. */
+            if(!invalidated && entry->memory.importedDescriptor())
+                native_adreno_clear_ubwc_by_companion(entry->memory.importedDescriptor());
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+            entry->ubwc_anchor_handle=0;
+            entry->ubwc_anchor_pa=0;
+        } else if(entry->metadata_bytes==4u && memcmp(entry->metadata,"UBWC",4)==0 &&
+                  entry->memory.importedDescriptor()) {
+            native_adreno_clear_ubwc_by_companion(entry->memory.importedDescriptor());
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+            entry->ubwc_anchor_handle=0;
+            entry->ubwc_anchor_pa=0;
+        }
     }
     const size_t bytes=entry->memory.bytes();
     const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
@@ -1038,10 +1138,149 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
-    if(request->bytes>=4u && memcmp(request->text,"UBW0",4)==0) {
+    /* Reject malformed lengths for reserved metadata magics before any generic storage fallback (m3). */
+    if(request->bytes>=4u) {
+        const char *tag=request->text;
+        const bool isUbw0=memcmp(tag,"UBW0",4)==0;
+        const bool isDpuq=memcmp(tag,"DPUQ",4)==0;
+        const bool isUbwr=memcmp(tag,"UBWR",4)==0;
+        const bool isUbwi=memcmp(tag,"UBWI",4)==0;
+        const bool isUbw4=memcmp(tag,"UBW4",4)==0;
+        const bool isUbwc=memcmp(tag,"UBWC",4)==0;
+        const bool isUbwp=memcmp(tag,"UBWP",4)==0;
+        const bool isUbwq=memcmp(tag,"UBWQ",4)==0;
+        if((isUbw0 && request->bytes!=4u) ||
+           (isDpuq && request->bytes!=4u) ||
+           (isUbwr && request->bytes!=12u) ||
+           (isUbwi && request->bytes!=12u) ||
+           (isUbw4 && request->bytes!=20u) ||
+           (isUbwc && request->bytes!=28u) ||
+           (isUbwp && request->bytes!=36u) ||
+           (isUbwq && request->bytes!=28u)) {
+            return kIOReturnBadArgument;
+        }
+    }
+    if(request->bytes==4u && memcmp(request->text,"UBW0",4)==0) {
         if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
            !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
-        native_adreno_clear_ubwc_by_anchor(entry->memory.spans()[0].physical);
+        const uint64_t pa=entry->memory.spans()[0].physical;
+        if(entry->metadata_bytes==20u && memcmp(entry->metadata,"UBW4",4)==0) {
+            native_adreno_clear_ubwc_surface(pa);
+            memset(entry->metadata,0,sizeof(entry->metadata));
+            entry->metadata_bytes=0u;
+        } else if(entry->ubwc_comp_handle || entry->ubwc_comp_gen) {
+            /* Owned pair: invalidate only this client's exact (owner, anchor, desc, gen) tuple. A failed owned
+             * invalidation (entry already absent) only reconciles local state; it never falls back to an
+             * anchor-wide removal that could erase another owner's registration. */
+            (void)clearUbwcCompanionPair(*entry,true);
+        } else {
+            /* No local owned pair: legacy unpair. The DPU registry restricts anchor-wide removal to
+             * unowned (ownerId == 0) legacy "UBWC" entries, so another client's owned pair survives. */
+            native_adreno_clear_ubwc_by_anchor(pa);
+        }
+        return kIOReturnSuccess;
+    }
+    if(request->bytes==28u && memcmp(request->text,"UBWQ",4)==0) {
+        if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
+           !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+        if(!native_adreno_ubwc_companion_state_ready() || !native_adreno_dpu_ubwc_ready())
+            return kIOReturnUnsupported;
+        uint64_t compHandle=0;
+        uint32_t meta[4]={};
+        memcpy(&compHandle,request->text+4,sizeof(compHandle));
+        memcpy(meta,request->text+12,sizeof(meta));
+        Entry *comp=find(compHandle);
+        if(!comp || comp==entry || comp->unreleasable || !comp->imported ||
+           !comp->memory.spans() || !comp->memory.spanCount() || !comp->memory.spans()[0].physical ||
+           comp->memory.spans()[0].physical==entry->memory.spans()[0].physical ||
+           comp->memory.bytes()<meta[3]) {
+            return kIOReturnBadArgument;
+        }
+        return native_adreno_ubwc_companion_ready(entry->memory.spans()[0].physical,
+                                                  comp->memory.spans()[0].physical,
+                                                  meta[3],meta[0],meta[1],meta[2])
+            ?kIOReturnSuccess:kIOReturnNotFound;
+    }
+    if(request->bytes==12u && memcmp(request->text,"UBWI",4)==0) {
+        if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
+           !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+        if(!native_adreno_ubwc_companion_state_ready())return kIOReturnUnsupported;
+        uint64_t compGen=0;
+        memcpy(&compGen,request->text+4,sizeof(compGen));
+        if(!compGen)return kIOReturnBadArgument;
+        if(!entry->ubwc_comp_handle || !entry->ubwc_comp_desc || entry->ubwc_comp_gen!=compGen)
+            return kIOReturnNotFound;
+        const uint64_t pa=entry->memory.spans()[0].physical;
+        const bool invalidated=native_adreno_invalidate_ubwc_companion_owned(client_owner_id_,pa,entry->ubwc_comp_desc,compGen);
+        /* The local pair matched this client's exact tuple, so a registry miss means the registration is already
+         * gone (cross-owner replacement is refused): reconcile local state either way, never touch a successor. */
+        (void)clearUbwcCompanionPair(*entry,false);
+        return invalidated?kIOReturnSuccess:kIOReturnNotFound;
+    }
+    if(request->bytes==12u && memcmp(request->text,"UBWR",4)==0) {
+        if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
+           !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+        if(!native_adreno_ubwc_companion_state_ready() || !native_adreno_dpu_ubwc_ready())
+            return kIOReturnUnsupported;
+        uint64_t compGen=0;
+        memcpy(&compGen,request->text+4,sizeof(compGen));
+        if(!compGen)return kIOReturnBadArgument;
+        if(!entry->ubwc_comp_handle || !entry->ubwc_comp_desc || entry->ubwc_comp_gen!=compGen)
+            return kIOReturnNotFound;
+        Entry *comp=find(entry->ubwc_comp_handle);
+        if(!comp || !comp->imported || comp->ubwc_anchor_handle!=entry->handle ||
+           comp->memory.importedDescriptor()!=entry->ubwc_comp_desc)
+            return kIOReturnNotFound;
+        return native_adreno_commit_ubwc_companion_owned(client_owner_id_,
+                                                         entry->memory.spans()[0].physical,
+                                                         entry->ubwc_comp_desc,compGen)
+            ?kIOReturnSuccess:kIOReturnNotFound;
+    }
+    if(request->bytes==36u && memcmp(request->text,"UBWP",4)==0) {
+        if(!entry->imported || !entry->memory.spans() || !entry->memory.spanCount() ||
+           !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+        if(!native_adreno_ubwc_companion_state_ready() || !native_adreno_dpu_ubwc_ready())
+            return kIOReturnUnsupported;
+        uint64_t compHandle=0;
+        uint32_t meta[4]={};
+        uint64_t compGen=0;
+        memcpy(&compHandle,request->text+4,sizeof(compHandle));
+        memcpy(meta,request->text+12,sizeof(meta));
+        memcpy(&compGen,request->text+28,sizeof(compGen));
+        Entry *comp=find(compHandle);
+        if(!compGen || !comp || comp==entry || comp->unreleasable || !comp->imported || comp->memory.readOnly() ||
+           !comp->memory.importedDescriptor() || comp->memory.bytes()<meta[3] ||
+           !comp->memory.spans() || !comp->memory.spanCount() || !comp->memory.spans()[0].physical ||
+           comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {
+            return kIOReturnBadArgument;
+        }
+        if(comp->ubwc_anchor_handle && comp->ubwc_anchor_handle!=entry->handle)
+            return kIOReturnBusy;
+        if(anchorAliasPaired(entry,entry->memory.spans()[0].physical))
+            return kIOReturnBusy;
+        if(entry->ubwc_comp_gen==compGen && entry->ubwc_comp_desc &&
+           entry->ubwc_comp_desc!=comp->memory.importedDescriptor()) {
+            return kIOReturnBadArgument;
+        }
+        const uint64_t anchorPa=entry->memory.spans()[0].physical;
+        void *const compDesc=comp->memory.importedDescriptor();
+        if(!native_adreno_note_ubwc_companion_pending_owned(client_owner_id_,anchorPa,compDesc,
+                                                            meta[3],meta[0],meta[1],meta[2],compGen))
+            return kIOReturnNoResources;
+        if(entry->ubwc_comp_handle || entry->ubwc_comp_gen)
+            (void)clearUbwcCompanionPair(*entry,false);
+        if(comp->metadata_bytes==20u && memcmp(comp->metadata,"UBW4",4)==0 && comp->memory.spanCount()) {
+            native_adreno_clear_ubwc_surface(comp->memory.spans()[0].physical);
+        }
+        memset(comp->metadata,0,sizeof(comp->metadata));
+        memcpy(comp->metadata,"UBWP",4);
+        memcpy(comp->metadata+4,&compGen,sizeof(compGen));
+        comp->metadata_bytes=12u;
+        comp->ubwc_anchor_handle=entry->handle;
+        comp->ubwc_anchor_pa=anchorPa;
+        entry->ubwc_comp_handle=comp->handle;
+        entry->ubwc_comp_desc=compDesc;
+        entry->ubwc_comp_gen=compGen;
         return kIOReturnSuccess;
     }
     if(entry->imported &&
@@ -1067,19 +1306,28 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
            comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {
             return kIOReturnBadArgument;
         }
-        if(!native_adreno_note_ubwc_companion(entry->memory.spans()[0].physical,
+        const uint64_t anchorPa=entry->memory.spans()[0].physical;
+        if(anchorAliasPaired(entry,anchorPa))
+            return kIOReturnBusy;
+        if(!native_adreno_note_ubwc_companion(anchorPa,
                                               comp->memory.importedDescriptor(),
                                               meta[3],meta[0],meta[1],meta[2]))
             return kIOReturnNoResources;
+        if(entry->ubwc_comp_handle || entry->ubwc_comp_gen)
+            (void)clearUbwcCompanionPair(*entry,false);
         if(comp->metadata_bytes==20u && memcmp(comp->metadata,"UBW4",4)==0 && comp->memory.spanCount()) {
             native_adreno_clear_ubwc_surface(comp->memory.spans()[0].physical);
         }
+        memset(comp->metadata,0,sizeof(comp->metadata));
         memcpy(comp->metadata,"UBWC",4);
         comp->metadata_bytes=4u;
+        comp->ubwc_anchor_handle=0;
+        comp->ubwc_anchor_pa=0;
         return kIOReturnSuccess;
     }
     if(entry->imported && ((entry->metadata_bytes==20u && !memcmp(entry->metadata,"UBW4",4)) ||
-                           (entry->metadata_bytes==4u && !memcmp(entry->metadata,"UBWC",4)))) {
+                           (entry->metadata_bytes==4u && !memcmp(entry->metadata,"UBWC",4)) ||
+                           (entry->metadata_bytes==12u && !memcmp(entry->metadata,"UBWP",4)))) {
         return entry->metadata_bytes==request->bytes && !memcmp(entry->metadata,request->text,request->bytes)
             ?kIOReturnSuccess:kIOReturnBusy;
     }
