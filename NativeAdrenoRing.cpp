@@ -744,15 +744,28 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
     if(observed)*observed=0;
     if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
     if(!fence || fence>seqno_)return NativeAdrenoRingFenceArgument;
-    uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
+    const bool have_clock=clock && clock->now_us;
+    const uint64_t start=have_clock?clock->now_us(clock->cookie):0;
+    const uint32_t spin_limit=(have_clock && spin_us_)?(spin_us_<timeout_us?spin_us_:timeout_us):0;
+    bool spinning=spin_limit>0;
     for(;;) {
         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
         const uint32_t value=fence_[1];
         if(observed)*observed=value;
         if(value>=fence) {if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
             return NativeAdrenoRingFenceComplete;}
-        if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
-        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
+        if(!have_clock)return NativeAdrenoRingFenceTimeout;
+        const uint64_t elapsed=clock->now_us(clock->cookie)-start;
+        if(spinning) {
+            if(elapsed<spin_limit) {
+#if defined(__arm64__) || defined(__aarch64__)
+                asm volatile("yield":::"memory");
+#endif
+                continue;
+            }
+            spinning=false;
+        }
+        if(elapsed>=timeout_us)return NativeAdrenoRingFenceTimeout;
         if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
     }
 }

@@ -352,5 +352,40 @@ int main()
         CHECK(r.restart(2)==kIOReturnSuccess && (fence[16]>>16&127)==0x21);
         std::puts("PASS preemption postamble, MARKER(0x100)-before-YIELD, restorePreemptState, executed table snapshot, inactive-ring read pointer and restart");
     }
+    {
+        /* Optional bounded spin before clock->idle(): default 0 preserves immediate idle(). */
+        NativeAdrenoRing r;peer=Peer{};uint32_t ring[8192]={};uint32_t local_fence[1024]={};uint32_t seq=0;
+        CHECK(r.spinUs()==0);
+        r.setSpinUs(9999);CHECK(r.spinUs()==2000);
+        r.setSpinUs(0);CHECK(r.spinUs()==0);
+        const NativeAdrenoRingIo io{&peer,write32,read32,barrier,nullptr,nullptr};
+        const NativeAdrenoRingCache cache{&peer,publish,acquire};
+        CHECK(r.attach(&io,&cache,ring,sizeof(ring),0x200000,local_fence,sizeof(local_fence),0x300000)==kIOReturnSuccess);
+        const uint32_t nop=0x70000000u;
+        CHECK(r.submit(&nop,1,&seq)==kIOReturnSuccess);
+
+        struct SpinCtx {uint64_t t;uint32_t *fence;uint32_t target;unsigned idles;uint64_t complete_at;};
+        auto spin_now=[](void *c)->uint64_t{auto *s=static_cast<SpinCtx *>(c);s->t+=10;if(s->complete_at && s->t>=s->complete_at)s->fence[1]=s->target;return s->t;};
+        auto spin_idle=[](void *c)->int{auto *s=static_cast<SpinCtx *>(c);++s->idles;s->t+=100;return 0;};
+
+        /* Default (spin_us=0) immediately invokes idle(). */
+        SpinCtx c0{0,local_fence,seq,0,0};
+        const NativeAdrenoRingClock clk0{&c0,spin_now,spin_idle};
+        CHECK(r.wait(seq,&clk0,50,nullptr)==NativeAdrenoRingFenceTimeout && c0.idles==1);
+
+        /* Spin window (50 us) absorbs early completion with zero idle() calls. */
+        r.setSpinUs(50);
+        SpinCtx c1{0,local_fence,seq,0,30};
+        const NativeAdrenoRingClock clk1{&c1,spin_now,spin_idle};
+        CHECK(r.wait(seq,&clk1,200,nullptr)==NativeAdrenoRingFenceComplete && c1.idles==0);
+
+        /* Spin window falls through to idle() and still respects timeout_us. */
+        local_fence[1]=0;
+        CHECK(r.submit(&nop,1,&seq)==kIOReturnSuccess);
+        SpinCtx c2{0,local_fence,seq,0,0};
+        const NativeAdrenoRingClock clk2{&c2,spin_now,spin_idle};
+        CHECK(r.wait(seq,&clk2,100,nullptr)==NativeAdrenoRingFenceTimeout && c2.idles==1);
+        std::puts("PASS optional fence spin wait (default off, clamp, early completion, idle fallback)");
+    }
 
 }
