@@ -1149,17 +1149,16 @@ static NativeAdrenoDisplayWakeInfo sampleDisplayWakeInfo()
     return info;
 }
 /* g.wake_lock is allocated once at publish (line 2179) and never destroyed for the driver's lifetime. */
-static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
+static IOReturn dispatchWithScanoutWait(native_adreno_scanout::ScanoutWaitState &waitState,
+    const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
     const void *input,size_t inputSize,void *output,size_t outputSize,uint64_t *lockWait,ScanoutTimeoutLog *timeoutLog)
 {
-    native_adreno_scanout::ScanoutWaitState waitState{};
-    bool countedAttempt=false;
     for(;;) {
         if(!live || !client)return kIOReturnNotReady;
         const IOReturn rc=client->dispatch(method,input,inputSize,output,outputSize,&g.clock);
         if(rc!=kIOReturnBusy ||
            (method!=NativeAdrenoMethodSubmitManifest && method!=NativeAdrenoMethodSubmitManifestFlex)) {
-            if(countedAttempt)
+            if(waitState.initialized)
                 __atomic_fetch_add(native_adreno_scanout_waits+1,1u,__ATOMIC_RELAXED);
             return rc;
         }
@@ -1174,9 +1173,6 @@ static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient 
             nanoseconds_to_absolutetime(250ull*NSEC_PER_MSEC,&graceAbs);
             nanoseconds_to_absolutetime(1500ull*NSEC_PER_MSEC,&maxAbs);
             waitState.init(now,wakeInfo,baseAbs,graceAbs,maxAbs,baseAbs);
-        }
-        if(!countedAttempt) {
-            countedAttempt=true;
             __atomic_fetch_add(stats,1u,__ATOMIC_RELAXED);
         }
         bool sawWake=false;
@@ -1371,7 +1367,19 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
         ScanoutTimeoutLog timeoutLog{};
         const bool is_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex);
-        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait,&timeoutLog);
+        const bool retry_retire_busy=freeing || is_submit || method==NativeAdrenoMethodCloseQueue;
+        status=native_adreno_scanout::dispatchWithRetireRetry(
+            [&](native_adreno_scanout::ScanoutWaitState &waitState) {
+                return dispatchWithScanoutWait(waitState,connection->live_,connection->core_,method,
+                    input,input_size,output,output_size,lockWait,&timeoutLog);
+            },
+            [&](IOReturn rc) {
+                if(!retry_retire_busy || rc!=kIOReturnBusy || !g.retire_in_flight || !connection->live_)return false;
+                if(freeing)connection->core_->collectFreedPages(nullptr);
+                waitRetireIdleLocked();
+                if(freeing && connection->live_)connection->core_->collectFreedPages(&freed);
+                return true;
+            });
         if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
             NativeAdrenoAbiWaitFence wf{};
             if(input && input_size==sizeof(wf))memcpy(&wf,input,sizeof(wf));
@@ -1386,16 +1394,6 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 else if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(wf.fence)))status=kIOReturnTimeout;
                 else status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
                 if(status==kIOReturnBusy)status=kIOReturnTimeout;
-            }
-        } else {
-            const bool retry_retire_busy=(freeing || is_submit || method==NativeAdrenoMethodCloseQueue);
-            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
-                if(freeing)connection->core_->collectFreedPages(nullptr);
-                waitRetireIdleLocked();
-                if(connection->live_) {
-                    if(freeing)connection->core_->collectFreedPages(&freed);
-                    status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
-                } else status=kIOReturnNotReady;
             }
         }
         if(is_submit || method==NativeAdrenoMethodWaitFence)

@@ -361,7 +361,8 @@ public:
     IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* msm's hangcheck_handler, for the caller to run every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms): *hung when the ring fence did not move
      * since the last check while work is pending and the CP made no progress either (a6xx_progress: IB1/IB2 base and remaining words, at
-     * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). */
+     * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). A stranded job or a dead switch still in
+     * flight also requests recovery, even if the newest fence has completed. */
     IOReturn hangCheck(bool *hung);
     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives

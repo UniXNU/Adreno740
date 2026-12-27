@@ -1485,7 +1485,7 @@ int main()
             CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0 && oob.acquires==oob.releases);
         }
         /* Case 3: forgetVm() waits for preempt_.inFlight() before writing TTBR0 and refuses on stuck switch. */
-        {
+        for(bool timeout:{false,true}) {
             oob=OobTracker{};
             Path p;CHECK(exposed(p)==kIOReturnSuccess);
             /* Create a second VM with its own ASID/root on the same SMMU context bank. */
@@ -1541,20 +1541,44 @@ int main()
             CHECK(p.submit.forgetVm(&procVm,&stuckClk,30)==kIOReturnTimeout);
             CHECK(spy.calls==0);
 
-            /* Subcase 3b: Preemption completes during forgetVm() wait -> writeTbl runs ONLY AFTER !inFlight(), and smmu_cpu[] is refreshed! */
-            static unsigned ticks=0; ticks=0;
-            const NativeAdrenoRingClock drainClk{&cp,cnow,[](void *) -> int {
-                clock_us+=10;
-                if(++ticks==2)cp.regs[0x08a0]=0x340;
-                return 0;
-            }};
-            CHECK(p.submit.forgetVm(&procVm,&drainClk,1000)==kIOReturnSuccess);
-            CHECK(ticks>=2 && spy.calls==1 && !spy.saw_inflight && spy.last==p.vm.ttbr0());
+            if(timeout) {
+                /* The last fence is complete. A late IRQ cannot disarm the timed-out idle return. */
+                clock_us+=1100000;
+                CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.deadReason()==2);
+                CHECK(oob.depth==0 && p.submit.outstanding()==0);
+                cp.regs[0x08a0]&=~1u;
+                CHECK(!p.submit.preemptIrq());
+                NativeAdrenoPreemptStats st{};uint32_t loaded=0,cntl=0;bool flight=false;
+                CHECK(p.submit.preemptStats(&st,&loaded,&flight,&cntl) && flight && loaded==1);
+                CHECK(st.completed==1 && st.faulted==1);
+                CHECK(p.submit.forgetVm(&procVm,&stuckClk,30)==kIOReturnTimeout && spy.calls==0);
+                CHECK(p.submit.detach()==kIOReturnBusy);
+
+                bool hung=false;
+                CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);
+                NativeAdrenoRecovery result{};
+                auto restart=[](void *,NativeAdrenoRing *r,uint32_t done)->IOReturn {return r->restart(done);};
+                CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnSuccess);
+                CHECK(!result.guilty && !result.replayed && result.completed==lf && p.ring.current());
+                CHECK(p.submit.preemptStats(&st,&loaded,&flight,&cntl) && !flight && loaded==0);
+                CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
+                CHECK(p.submit.forgetVm(&procVm,&ringclock,1000)==kIOReturnSuccess);
+                std::puts("PASS idle return timeout rejects a late IRQ and recovers before VM teardown");
+            } else {
+                /* Normal completion permits TTBR0 writes and refreshes both restore pages. */
+                static unsigned ticks=0; ticks=0;
+                const NativeAdrenoRingClock drainClk{&cp,cnow,[](void *) -> int {
+                    clock_us+=10;
+                    if(++ticks==2)cp.regs[0x08a0]=0x340;
+                    return 0;
+                }};
+                CHECK(p.submit.forgetVm(&procVm,&drainClk,1000)==kIOReturnSuccess);
+                CHECK(ticks>=2 && spy.calls==1 && !spy.saw_inflight && spy.last==p.vm.ttbr0());
+                uint64_t smmu0=0,smmu1=0;
+                std::memcpy(&smmu0,info[0]+8,8);std::memcpy(&smmu1,info[1]+8,8);
+                CHECK(smmu0==p.vm.ttbr0() && smmu1==p.vm.ttbr0());
+            }
             CHECK(oob.depth==0 && oob.acquires==oob.releases);
-            /* Verify smmu_cpu[0] and smmu_cpu[1] now carry default TTBR0, not procVm's freed TTBR0. */
-            uint64_t smmu0=0,smmu1=0;
-            std::memcpy(&smmu0,info[0]+8,8);std::memcpy(&smmu1,info[1]+8,8);
-            CHECK(smmu0==p.vm.ttbr0() && smmu1==p.vm.ttbr0());
 
             CHECK(procVm.unmap(procHandle)==kIOReturnSuccess && procVm.detach()==kIOReturnSuccess && pTables.release()==kIOReturnSuccess);
             CHECK(p.submit.detach()==kIOReturnSuccess);

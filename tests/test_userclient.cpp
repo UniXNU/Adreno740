@@ -941,6 +941,10 @@ int main()
             CHECK(p.client.query(&qp)==kIOReturnSuccess);
             CHECK((qp.flags & NativeAdrenoParamsScanoutCancelReturn) != 0);
             CHECK((qp.flags & NativeAdrenoParamsUbwcCompanionState) == 0);
+            /* The older provider supports DPUQ even though this import is off screen. */
+            NativeAdrenoAbiMetadata dpuq{imp[0].handle,4,0,{}};
+            std::memcpy(dpuq.text,"DPUQ",4);
+            CHECK(p.client.setMetadata(&dpuq)==kIOReturnNotFound);
             NativeAdrenoAbiMetadata setNorm{imp[0].handle,4,0,{}};
             std::memcpy(setNorm.text,"KEEP",4);
             CHECK(p.client.setMetadata(&setNorm)==kIOReturnSuccess);

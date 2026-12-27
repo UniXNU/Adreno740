@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Board-agnostic bidirectional GPU <-> DPU scanout synchronization and UBWC metadata contract.
- * Display/DPU drivers (e.g. GopFramebuffer) may override the weak consumer-side hooks below
+ * Display/DPU drivers (e.g. GopFramebuffer) may override the weak consumer-side fallbacks
  * with strong extern "C" definitions; Adreno740 exports the producer-side symbols. */
 
 struct NativeAdrenoScanoutSurface {
@@ -278,30 +278,40 @@ struct ScanoutWaitState {
     }
 };
 
+/* Retirement drops the submit lock. Recheck scanout on every dispatch and
+ * keep the first conflict's deadlines even if retirement intervenes. */
+template <class Dispatch, class WaitIfRetiring>
+auto dispatchWithRetireRetry(Dispatch dispatch, WaitIfRetiring waitIfRetiring) {
+    ScanoutWaitState wait{};
+    for (unsigned retries = 0;; ++retries) {
+        const auto result = dispatch(wait);
+        if (retries == 64 || !waitIfRetiring(result)) return result;
+    }
+}
+
 } /* namespace native_adreno_scanout */
 extern "C" {
 #endif
 
-/* Weak consumer-side hooks (overridden by GopFramebuffer / DPU driver when present). */
-bool native_adreno_scanout_busy(uint64_t first_pa) __attribute__((weak));
-/* Strong provider declaration (weak fallback lives only in NativeAdrenoUserClient.cpp). */
+/* Only the fallback definitions in NativeAdrenoUserClient.cpp are weak. */
+bool native_adreno_scanout_busy(uint64_t first_pa);
 bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out);
-unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *out, unsigned capacity) __attribute__((weak));
-const uint64_t *native_adreno_scanout_leaves(uint32_t iova) __attribute__((weak));
-bool native_adreno_dpu_ubwc_ready(void) __attribute__((weak));
-bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa) __attribute__((weak));
-bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) __attribute__((weak));
-bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) __attribute__((weak));
-bool native_adreno_ubwc_companion_state_ready(void) __attribute__((weak));
-bool native_adreno_note_ubwc_companion_pending_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2, uint64_t gen) __attribute__((weak));
-bool native_adreno_commit_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint64_t gen) __attribute__((weak));
-bool native_adreno_invalidate_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint64_t gen) __attribute__((weak));
+unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *out, unsigned capacity);
+const uint64_t *native_adreno_scanout_leaves(uint32_t iova);
+bool native_adreno_dpu_ubwc_ready(void);
+bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa);
+bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2);
+bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2);
+bool native_adreno_ubwc_companion_state_ready(void);
+bool native_adreno_note_ubwc_companion_pending_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2, uint64_t gen);
+bool native_adreno_commit_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint64_t gen);
+bool native_adreno_invalidate_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint64_t gen);
 bool native_adreno_ubwc_companion_ready(uint64_t anchor_pa, uint64_t comp_pa,
                                         uint32_t bytes, uint32_t m0,
-                                        uint32_t m1, uint32_t m2) __attribute__((weak));
-void native_adreno_clear_ubwc_surface(uint64_t first_pa) __attribute__((weak));
-void native_adreno_clear_ubwc_by_companion(void *companion_desc) __attribute__((weak));
-void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) __attribute__((weak));
+                                        uint32_t m1, uint32_t m2);
+void native_adreno_clear_ubwc_surface(uint64_t first_pa);
+void native_adreno_clear_ubwc_by_companion(void *companion_desc);
+void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa);
 
 /* Strong producer-side exports provided by Adreno740 (NativeAdrenoPublish.cpp). */
 void native_adreno_scanout_released(void);
@@ -313,6 +323,6 @@ extern volatile uint32_t native_adreno_scanout_waits[7];
 #if defined(__cplusplus)
 }
 class NativeAdrenoMemory;
-extern "C" uint64_t native_adreno_scanout_writer(const NativeAdrenoMemory &memory, uint64_t offset, uint64_t bytes) __attribute__((weak));
+extern "C" uint64_t native_adreno_scanout_writer(const NativeAdrenoMemory &memory, uint64_t offset, uint64_t bytes);
 #endif
 #endif

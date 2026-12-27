@@ -1878,7 +1878,7 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     /* The newest submission of either ring: each ring's fence numbers rise, so the later of the two is the device's newest. */
     const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
     const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
-    if(!last)return kIOReturnSuccess;
+    if(!last && !preempt_.inFlight())return kIOReturnSuccess;
     /* A job on a ring that the CP cannot reach: switching was given up (dead), or a second-ring job has waited so long that the
      * switch is not coming. The first ring's progress hides this from the check below, so it is judged on its own. */
     if(preemption()) {
@@ -1893,17 +1893,20 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
         const bool reachable=!preempt_.inFlight() && !pendingOn(0);
         /* The same holds for a first-ring job once switching is given up with the CP left on the second ring (a switch back that
          * the CP never finished): the job waits for a CP that will not come, and is not to blame for it. */
-        for(auto &job:jobs_)if(job.active && !job.retiring && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
+        const Job *stranded=nullptr;
+        for(const auto &job:jobs_)if(job.active && !job.retiring && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
             const bool aged=job.ring==1 && reachable && now && job.submit_us && now-job.submit_us>PreemptStrandedUs;
-            if(preempt_dead_ || aged) {
-                /* Keep the stranded ring's state before recovery rewrites its pointers. */
-                native_adreno_stall_hang=0;
-                snapshot(job.fence,fence_issued_,now,0,ring(job.ring));
-                markPreemptDead(preempt_dead_?dead_reason_:3);
-                stranded_=true;*hung=true;++stats_.hangs;
-                native_adreno_stall_hang=(uint32_t)stats_.hangs;
-                return kIOReturnSuccess;
-            }
+            if(preempt_dead_ || aged) {stranded=&job;break;}
+        }
+        /* An idle return can time out after the last job retired. Only a CP restart
+         * can disarm a dead switch and make it safe to tear down the VM. */
+        if(stranded || (preempt_dead_ && preempt_.inFlight())) {
+            native_adreno_stall_hang=0;
+            snapshot(stranded?stranded->fence:last,fence_issued_,now,0,ring(stranded?stranded->ring:preempt_.loaded()));
+            if(!preempt_dead_)markPreemptDead(3);
+            stranded_=true;*hung=true;++stats_.hangs;
+            native_adreno_stall_hang=(uint32_t)stats_.hangs;
+            return kIOReturnSuccess;
         }
     }
     NativeAdrenoRing *const r=ringOfFence(last)?ringOfFence(last):ring(0);

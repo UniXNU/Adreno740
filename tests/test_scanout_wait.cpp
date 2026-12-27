@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <tuple>
 #include "../NativeAdrenoScanoutSync.h"
@@ -39,11 +40,13 @@ static bool simDispatch(
     uint64_t *endMsOut,
     int *waitersOut,
     const char **outcomeOut,
-    const std::function<bool(uint64_t)> &busyAfterLock = nullptr)
+    const std::function<bool(uint64_t)> &busyAfterLock = nullptr,
+    ScanoutWaitState *invocation = nullptr)
 {
     uint64_t now = startMs;
     int waiters = 0;
-    ScanoutWaitState ws{};
+    ScanoutWaitState local{};
+    ScanoutWaitState &ws = invocation ? *invocation : local;
     for (;;) {
         if (!liveAt(now)) {
             *endMsOut = now;
@@ -375,6 +378,47 @@ int main() {
         CHECK(postLockChecks == 1);
         CHECK(end == 250u);
         CHECK(outcome && outcome[0] == 'o');
+    }
+
+    /* Retirement releases the lock. The display takes the surface and cancels
+     * before the retry, either on first contention or after an earlier wait. */
+    for (bool priorWait : {false, true}) {
+        uint64_t now = 0;
+        unsigned dispatches = 0, retireWaits = 0, sleeps = 0;
+        bool retiring = true;
+        const char *result = native_adreno_scanout::dispatchWithRetireRetry(
+            [&](ScanoutWaitState &ws) {
+                ++dispatches;
+                int waiters = -1;
+                const char *outcome = nullptr;
+                const bool available = simDispatch(
+                    now,
+                    [&](uint64_t) {
+                        if (retiring) return makeInfo(NATIVE_ADRENO_DISP_WAKE_NONE, 1u, 0u);
+                        return makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, priorWait ? 1u : 0u, 0u);
+                    },
+                    [&](uint64_t t) { return !retiring || (priorWait && t < 100u); },
+                    [](uint64_t) { return true; },
+                    [&](uint64_t, uint64_t dl) {
+                        ++sleeps;
+                        CHECK(dl == 250u);
+                        return retiring ? 100u : dl;
+                    },
+                    [](uint64_t, uint64_t) { return 0; },
+                    &now, &waiters, &outcome, nullptr, &ws);
+                CHECK(waiters == 0);
+                return available && retiring ? "busy" : outcome;
+            },
+            [&](const char *outcome) {
+                if (!retiring || std::strcmp(outcome, "busy")) return false;
+                ++retireWaits;
+                now += 100u;
+                retiring = false;
+                return true;
+            });
+        CHECK(dispatches == 2 && retireWaits == 1 && std::strcmp(result, "aborted") == 0);
+        CHECK(now == (priorWait ? 250u : 100u));
+        CHECK(sleeps == (priorWait ? 2u : 0u));
     }
 
     std::puts("test_scanout_wait: PASS");
