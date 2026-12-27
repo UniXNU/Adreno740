@@ -148,12 +148,21 @@ struct ScanoutWaitState {
     bool initialized = false;
     bool sawActive = false;
     bool cancelSeen = false;
+    bool sleepCancelled = false;
     uint32_t cancelGen = 0u;
     uint64_t cancelSeenAbs = 0u;
     bool hasReadySeen = false;
     uint64_t readySeenAbs = 0u;
     bool hasLastValid = false;
     NativeAdrenoDisplayWakeInfo lastValid{};
+
+    static bool isSystemSleepCancel(const struct NativeAdrenoDisplayWakeInfo &info) {
+        /* ShengDisplayStandby synthesizes {done_abs=0, gen=0, state=CANCEL} exclusively for
+         * sheng_system_sleeping != 0; non-sleep want_off/clock-gate paths carry real gWakeGen. */
+        return info.state == NATIVE_ADRENO_DISP_WAKE_CANCEL && info.gen == 0u && info.done_abs == 0u;
+    }
+
+    bool displayCancelled() const { return cancelSeen; }
 
     static uint64_t addSat(uint64_t a, uint64_t b) {
         return UINT64_MAX - a < b ? UINT64_MAX : (a + b);
@@ -169,6 +178,7 @@ struct ScanoutWaitState {
         initialized = true;
         sawActive = false;
         cancelSeen = false;
+        sleepCancelled = false;
         cancelGen = 0u;
         cancelSeenAbs = 0u;
         hasReadySeen = false;
@@ -182,6 +192,7 @@ struct ScanoutWaitState {
             sawActive = (info.state == NATIVE_ADRENO_DISP_WAKE_ACTIVE);
             if (info.state == NATIVE_ADRENO_DISP_WAKE_CANCEL) {
                 cancelSeen = true;
+                sleepCancelled = isSystemSleepCancel(info);
                 cancelGen = info.gen;
                 cancelSeenAbs = nowAbs;
             }
@@ -206,11 +217,17 @@ struct ScanoutWaitState {
                 cancelGen = info.gen;
                 cancelSeenAbs = nowAbs;
             }
+            sleepCancelled = isSystemSleepCancel(info);
             hasReadySeen = false;
             readySeenAbs = 0u;
+            if (sleepCancelled) {
+                if (sawWakeOut) *sawWakeOut = false;
+                return 0u;
+            }
             limitAbs = baseLimitAbs;
         } else if (info.state == NATIVE_ADRENO_DISP_WAKE_ACTIVE) {
             cancelSeen = false;
+            sleepCancelled = false;
             cancelGen = 0u;
             cancelSeenAbs = 0u;
             sawActive = true;
@@ -224,6 +241,7 @@ struct ScanoutWaitState {
                 wakeCompleted = (info.done_abs > cancelSeenAbs);
                 if (wakeCompleted) {
                     cancelSeen = false;
+                    sleepCancelled = false;
                     cancelGen = 0u;
                     cancelSeenAbs = 0u;
                 }
@@ -248,6 +266,7 @@ struct ScanoutWaitState {
             }
         } else {
             /* NONE without confirmed READY grants no extra post-wake grace. */
+            sleepCancelled = false;
             hasReadySeen = false;
             readySeenAbs = 0u;
             limitAbs = baseLimitAbs;
@@ -273,6 +292,13 @@ bool native_adreno_dpu_ubwc_ready(void) __attribute__((weak));
 bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa) __attribute__((weak));
 bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) __attribute__((weak));
 bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) __attribute__((weak));
+bool native_adreno_ubwc_companion_state_ready(void) __attribute__((weak));
+bool native_adreno_note_ubwc_companion_pending_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2, uint64_t gen) __attribute__((weak));
+bool native_adreno_commit_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint64_t gen) __attribute__((weak));
+bool native_adreno_invalidate_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa, void *companion_desc, uint64_t gen) __attribute__((weak));
+bool native_adreno_ubwc_companion_ready(uint64_t anchor_pa, uint64_t comp_pa,
+                                        uint32_t bytes, uint32_t m0,
+                                        uint32_t m1, uint32_t m2) __attribute__((weak));
 void native_adreno_clear_ubwc_surface(uint64_t first_pa) __attribute__((weak));
 void native_adreno_clear_ubwc_by_companion(void *companion_desc) __attribute__((weak));
 void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) __attribute__((weak));

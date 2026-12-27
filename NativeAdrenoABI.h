@@ -59,8 +59,19 @@ enum {
     NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
     NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21: variable-packed SubmitManifestFlex (up to 32 IBs + 160 24B HasCpuTags accesses, <= 4080 B) */
     NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
-    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
+    NativeAdrenoParamsImportUncachedProbe = 256, /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
+    NativeAdrenoParamsScanoutCancelReturn = 512, /* Methods 19/21 return kIOReturnAborted (0xe00002eb) ONLY on pre-submission scanout/sleep-cancel rejection (zero new GPU fence issued) */
+    /* Bits 10..11 (1024 | 2048) are reserved by NativeMetal DPU_UBWC_MODE (shift 10, mask 3). */
+    NativeAdrenoParamsUbwcCompanionState = 4096  /* SetMetadata accepts 36B "UBWP" / 12B "UBWR" / 12B "UBWI" / 28B "UBWQ" explicit UBWC companion state protocol */
 };
+/* Pre-submission scanout/sleep-cancel return code from methods 19/21 (SubmitManifest /
+ * SubmitManifestFlex) when NativeAdrenoParamsScanoutCancelReturn is advertised. Matches
+ * kIOReturnAborted (0xe00002eb / -536870165); guarantees zero new GPU fence was issued. */
+#if defined(__cplusplus)
+static constexpr int32_t NativeAdrenoScanoutCancelStatus = static_cast<int32_t>(0xe00002ebu);
+#else
+#define NativeAdrenoScanoutCancelStatus ((int32_t)0xe00002eb)
+#endif
 enum {
     NativeAdrenoMapFlagRequireUncached = 1     /* BoMap reserved flag: require imported RW non-coherent (wb=0, sh=2) BO to have ownerUncached()==true, else kIOReturnUnsupported */
 };

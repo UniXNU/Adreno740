@@ -66,6 +66,7 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
 
 /* Strong overrides to verify GPU <-> DPU UBWC/DPUQ metadata hooks cleanly. */
 static bool g_ubwc_ready = false;
+static bool g_ubwc_state_ready = true;
 static bool g_companion_note_ok = true;
 static uint64_t g_dpu_scanout_pa = 0;
 static uint64_t g_last_ubw4_pa = 0;
@@ -76,27 +77,105 @@ static void *g_last_cleared_companion = nullptr;
 static uint64_t g_last_cleared_anchor = 0;
 static unsigned g_cleared_anchor_calls = 0;
 static unsigned g_cleared_companion_calls = 0;
+static unsigned g_owned_commit_calls = 0;
+static unsigned g_owned_invalidate_calls = 0;
+struct TestUbwcStateEntry {
+    uint64_t owner = 0;
+    uint64_t anchor = 0;
+    void *desc = nullptr;
+    uint64_t comp_pa = 0;
+    uint32_t bytes = 0;
+    uint32_t m0 = 0;
+    uint32_t m1 = 0;
+    uint32_t m2 = 0;
+    uint64_t gen = 0;
+    bool ready = false;
+};
+static std::vector<TestUbwcStateEntry> g_ubwc_state;
+static bool g_pending_note_ok = true;
 
 extern "C" bool native_adreno_dpu_ubwc_ready(void) { return g_ubwc_ready; }
+extern "C" bool native_adreno_ubwc_companion_state_ready(void) { return g_ubwc_state_ready; }
 extern "C" bool native_adreno_is_dpu_scanout_surface(uint64_t pa) { return pa && pa == g_dpu_scanout_pa; }
 extern "C" bool native_adreno_note_ubwc_surface(uint64_t pa, uint32_t, uint32_t, uint32_t, uint32_t) {
     g_last_ubw4_pa = pa;
     return true;
 }
-extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor, void *desc, uint32_t, uint32_t, uint32_t, uint32_t) {
-    if (!g_companion_note_ok) return false;
+extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor, void *desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) {
+    if (!g_companion_note_ok || !desc) return false;
+    const uint64_t comp_pa = static_cast<IOMemoryDescriptor *>(desc)->physical_base;
+    if (!comp_pa) return false;
     g_last_companion_anchor = anchor;
     g_last_companion_desc = desc;
+    for (auto &e : g_ubwc_state) {
+        if (e.anchor == anchor) { e = {0u, anchor, desc, comp_pa, bytes, m0, m1, m2, 0u, true}; return true; }
+    }
+    g_ubwc_state.push_back({0u, anchor, desc, comp_pa, bytes, m0, m1, m2, 0u, true});
     return true;
+}
+extern "C" bool native_adreno_note_ubwc_companion_pending_owned(uint64_t owner, uint64_t anchor, void *desc, uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2, uint64_t gen) {
+    if (!g_pending_note_ok || !owner || !anchor || !desc || !gen) return false;
+    const uint64_t comp_pa = static_cast<IOMemoryDescriptor *>(desc)->physical_base;
+    if (!comp_pa) return false;
+    for (auto &e : g_ubwc_state) {
+        if (e.anchor == anchor) {
+            if (e.owner != 0u && e.owner != owner) return false;
+            if (e.owner == owner && e.gen == gen && e.desc != desc) return false;
+            e = {owner, anchor, desc, comp_pa, bytes, m0, m1, m2, gen, false};
+            return true;
+        }
+    }
+    g_ubwc_state.push_back({owner, anchor, desc, comp_pa, bytes, m0, m1, m2, gen, false});
+    return true;
+}
+extern "C" bool native_adreno_commit_ubwc_companion_owned(uint64_t owner, uint64_t anchor, void *desc, uint64_t gen) {
+    ++g_owned_commit_calls;
+    if (!owner || !anchor || !desc || !gen) return false;
+    for (auto &e : g_ubwc_state) {
+        if (e.owner == owner && e.anchor == anchor && e.desc == desc && e.gen == gen) {
+            e.ready = true;
+            return true;
+        }
+    }
+    return false;
+}
+extern "C" bool native_adreno_invalidate_ubwc_companion_owned(uint64_t owner, uint64_t anchor, void *desc, uint64_t gen) {
+    ++g_owned_invalidate_calls;
+    if (!owner || !anchor || !desc || !gen) return false;
+    for (size_t i = 0; i < g_ubwc_state.size(); ++i) {
+        if (g_ubwc_state[i].owner == owner && g_ubwc_state[i].anchor == anchor &&
+            g_ubwc_state[i].desc == desc && g_ubwc_state[i].gen == gen) {
+            g_ubwc_state.erase(g_ubwc_state.begin() + ptrdiff_t(i));
+            return true;
+        }
+    }
+    return false;
+}
+extern "C" bool native_adreno_ubwc_companion_ready(uint64_t anchor_pa, uint64_t comp_pa,
+                                                   uint32_t bytes, uint32_t m0,
+                                                   uint32_t m1, uint32_t m2) {
+    if (!anchor_pa || !comp_pa) return false;
+    for (const auto &e : g_ubwc_state) {
+        if (e.anchor == anchor_pa && e.ready && e.desc && e.comp_pa == comp_pa &&
+            e.bytes == bytes && e.m0 == m0 && e.m1 == m1 && e.m2 == m2) {
+            return true;
+        }
+    }
+    return false;
 }
 extern "C" void native_adreno_clear_ubwc_surface(uint64_t pa) { g_last_cleared_ubw4_pa = pa; }
 extern "C" void native_adreno_clear_ubwc_by_companion(void *desc) {
     g_last_cleared_companion = desc;
     ++g_cleared_companion_calls;
+    g_ubwc_state.erase(std::remove_if(g_ubwc_state.begin(), g_ubwc_state.end(),
+        [desc](const TestUbwcStateEntry &e) { return e.desc == desc; }), g_ubwc_state.end());
 }
 extern "C" void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
     g_last_cleared_anchor = anchor_pa;
     ++g_cleared_anchor_calls;
+    /* Owner-aware like ShengDpu9Backend (R2 M8): legacy anchor-wide removal only clears ownerId == 0 entries. */
+    g_ubwc_state.erase(std::remove_if(g_ubwc_state.begin(), g_ubwc_state.end(),
+        [anchor_pa](const TestUbwcStateEntry &e) { return e.anchor == anchor_pa && e.owner == 0u; }), g_ubwc_state.end());
 }
 
 #define SMMU_BYTES 0x40000
@@ -417,6 +496,500 @@ int main() {
         NativeAdrenoAbiBoFree freeReq{ compRep.handle };
         CHECK(client.freeBo(&freeReq) == kIOReturnSuccess);
         CHECK(g_cleared_companion_calls == 1 && g_last_cleared_companion != nullptr);
+
+        /* 8. P3/P4 query flags (512 & 4096, bits 10..11 left untouched) + "UBWP" / "UBWR" / "UBWI" state protocol. */
+        {
+            static_assert(NativeAdrenoParamsScanoutCancelReturn == 512, "bit 9");
+            static_assert(NativeAdrenoParamsUbwcCompanionState == 4096, "bit 12");
+            static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata size unchanged");
+            NativeAdrenoAbiParams qp{};
+            /* M6: protocol support bit 4096 follows state_ready(), NOT live dpu_ubwc_ready(). */
+            g_ubwc_state_ready = false;
+            g_ubwc_ready = true;
+            CHECK(client.query(&qp) == kIOReturnSuccess);
+            CHECK((qp.flags & NativeAdrenoParamsScanoutCancelReturn) != 0);
+            CHECK((qp.flags & NativeAdrenoParamsUbwcCompanionState) == 0);
+            CHECK((qp.flags & (1024u | 2048u)) == 0);
+
+            g_ubwc_state_ready = true;
+            g_ubwc_ready = false;
+            CHECK(client.query(&qp) == kIOReturnSuccess);
+            CHECK((qp.flags & NativeAdrenoParamsScanoutCancelReturn) != 0);
+            CHECK((qp.flags & NativeAdrenoParamsUbwcCompanionState) != 0);
+            CHECK((qp.flags & (1024u | 2048u)) == 0);
+            g_ubwc_ready = true;
+            CHECK(client.query(&qp) == kIOReturnSuccess);
+            CHECK((qp.flags & NativeAdrenoParamsUbwcCompanionState) != 0);
+            CHECK((qp.flags & (1024u | 2048u)) == 0);
+
+            g_ubwc_state.clear();
+            g_pending_note_ok = true;
+            fixture.next_physical = 0x64000000;
+            impReq.address = 0x34000000; impReq.bytes = 16384;
+            NativeAdrenoAbiBoAllocReply pAnchor{}, pComp1{}, pComp2{}, pSmall{};
+            CHECK(client.importBo(&impReq, task, &pAnchor) == kIOReturnSuccess);
+            fixture.next_physical = 0x65000000;
+            impReq.address = 0x35000000; impReq.bytes = 16384;
+            CHECK(client.importBo(&impReq, task, &pComp1) == kIOReturnSuccess);
+            fixture.next_physical = 0x66000000;
+            impReq.address = 0x36000000; impReq.bytes = 16384;
+            CHECK(client.importBo(&impReq, task, &pComp2) == kIOReturnSuccess);
+            fixture.next_physical = 0x67000000;
+            impReq.address = 0x37000000; impReq.bytes = 4096;
+            CHECK(client.importBo(&impReq, task, &pSmall) == kIOReturnSuccess);
+
+            /* Alias import sharing pAnchor PA (for same-PA rejection). */
+            NativeAdrenoAbiBoAllocReply pSamePa{};
+            fixture.next_physical = 0x64000000;
+            impReq.address = 0x38000000; impReq.bytes = 16384;
+            CHECK(client.importBo(&impReq, task, &pSamePa) == kIOReturnSuccess);
+
+            /* Read-only companion import (for readOnly rejection). */
+            NativeAdrenoAbiBoAllocReply pReadOnly{};
+            fixture.next_physical = 0x68000000;
+            fixture.write_protected_imports = true;
+            impReq.address = 0x39000000; impReq.bytes = 16384;
+            CHECK(client.importBo(&impReq, task, &pReadOnly) == kIOReturnSuccess);
+            fixture.write_protected_imports = false;
+
+            auto makeUbwp = [](uint64_t anchor, uint64_t comp, uint32_t bytes, uint64_t gen) {
+                NativeAdrenoAbiMetadata m{};
+                m.handle = anchor; m.bytes = 36u;
+                std::memcpy(m.text, "UBWP", 4);
+                std::memcpy(m.text + 4, &comp, sizeof(comp));
+                uint32_t dims[4] = { 1280u, 720u, 5120u, bytes };
+                std::memcpy(m.text + 12, dims, sizeof(dims));
+                std::memcpy(m.text + 28, &gen, sizeof(gen));
+                return m;
+            };
+            auto makeUbwTag = [](const char tag[4], uint64_t anchor, uint64_t gen) {
+                NativeAdrenoAbiMetadata m{};
+                m.handle = anchor; m.bytes = 12u;
+                std::memcpy(m.text, tag, 4);
+                std::memcpy(m.text + 4, &gen, sizeof(gen));
+                return m;
+            };
+
+            /* UBWP validation failures. */
+            auto badZeroGen = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 0u);
+            CHECK(client.setMetadata(&badZeroGen) == kIOReturnBadArgument);
+            auto badSelf = makeUbwp(pAnchor.handle, pAnchor.handle, 16384u, 1u);
+            CHECK(client.setMetadata(&badSelf) == kIOReturnBadArgument);
+            auto badSamePa = makeUbwp(pAnchor.handle, pSamePa.handle, 16384u, 1u);
+            CHECK(client.setMetadata(&badSamePa) == kIOReturnBadArgument);
+            auto badRo = makeUbwp(pAnchor.handle, pReadOnly.handle, 16384u, 1u);
+            CHECK(client.setMetadata(&badRo) == kIOReturnBadArgument);
+            auto badSmall = makeUbwp(pAnchor.handle, pSmall.handle, 16384u, 1u);
+            CHECK(client.setMetadata(&badSmall) == kIOReturnBadArgument);
+            auto badOwned = makeUbwp(ownedRep.handle, pComp1.handle, 16384u, 1u);
+            CHECK(client.setMetadata(&badOwned) == kIOReturnBadArgument);
+            CHECK(g_ubwc_state.empty());
+
+            g_ubwc_ready = false;
+            auto ubwp1 = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 11u);
+            CHECK(client.setMetadata(&ubwp1) == kIOReturnUnsupported);
+            g_ubwc_ready = true;
+            g_pending_note_ok = false;
+            CHECK(client.setMetadata(&ubwp1) == kIOReturnNoResources);
+            g_pending_note_ok = true;
+
+            /* Set normal metadata on anchor and pair comp1 as pending gen=11. */
+            meta = {}; meta.handle = pAnchor.handle; meta.bytes = 4u; std::memcpy(meta.text, "ANCH", 4);
+            CHECK(client.setMetadata(&meta) == kIOReturnSuccess);
+            CHECK(client.setMetadata(&ubwp1) == kIOReturnSuccess);
+            CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 11u && !g_ubwc_state[0].ready);
+            getReq.handle = pComp1.handle;
+            CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 12u &&
+                  std::memcmp(outMeta.text, "UBWP", 4) == 0);
+            /* Ordinary setMetadata on pending companion is refused with kIOReturnBusy. */
+            NativeAdrenoAbiMetadata clobber{};
+            clobber.handle = pComp1.handle; clobber.bytes = 4u; std::memcpy(clobber.text, "NOPE", 4);
+            CHECK(client.setMetadata(&clobber) == kIOReturnBusy);
+
+            /* UBWR validation + stale gen vs matching gen commit. */
+            auto ubwr0 = makeUbwTag("UBWR", pAnchor.handle, 0u);
+            CHECK(client.setMetadata(&ubwr0) == kIOReturnBadArgument);
+            auto ubwrOwned = makeUbwTag("UBWR", ownedRep.handle, 11u);
+            CHECK(client.setMetadata(&ubwrOwned) == kIOReturnBadArgument);
+            auto ubwrStale = makeUbwTag("UBWR", pAnchor.handle, 10u);
+            CHECK(client.setMetadata(&ubwrStale) == kIOReturnNotFound);
+            CHECK(!g_ubwc_state[0].ready);
+            auto ubwrOk = makeUbwTag("UBWR", pAnchor.handle, 11u);
+            g_ubwc_ready = false;
+            CHECK(client.setMetadata(&ubwrOk) == kIOReturnUnsupported);
+            g_ubwc_ready = true;
+            CHECK(client.setMetadata(&ubwrOk) == kIOReturnSuccess);
+            CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 11u && g_ubwc_state[0].ready);
+
+            /* Replace with successor comp2 gen=12; stale UBWI(gen=11) MUST fail and keep comp2 intact. */
+            auto ubwp2 = makeUbwp(pAnchor.handle, pComp2.handle, 16384u, 12u);
+            CHECK(client.setMetadata(&ubwp2) == kIOReturnSuccess);
+            CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 12u && !g_ubwc_state[0].ready);
+            getReq.handle = pComp1.handle;
+            CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+            auto ubwi0 = makeUbwTag("UBWI", pAnchor.handle, 0u);
+            CHECK(client.setMetadata(&ubwi0) == kIOReturnBadArgument);
+            auto ubwiOwned = makeUbwTag("UBWI", ownedRep.handle, 12u);
+            CHECK(client.setMetadata(&ubwiOwned) == kIOReturnBadArgument);
+            auto ubwiStale = makeUbwTag("UBWI", pAnchor.handle, 11u);
+            CHECK(client.setMetadata(&ubwiStale) == kIOReturnNotFound);
+            CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 12u && !g_ubwc_state[0].ready);
+            getReq.handle = pComp2.handle;
+            CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 12u);
+
+            /* Matching UBWI(gen=12) works even when g_ubwc_ready == false and clears comp2 metadata. */
+            g_ubwc_ready = false;
+            auto ubwiOk = makeUbwTag("UBWI", pAnchor.handle, 12u);
+            CHECK(client.setMetadata(&ubwiOk) == kIOReturnSuccess);
+            CHECK(g_ubwc_state.empty());
+            getReq.handle = pComp2.handle;
+            CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+            /* Anchor normal metadata remains untouched. */
+            getReq.handle = pAnchor.handle;
+            CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 4u &&
+                  std::memcmp(outMeta.text, "ANCH", 4) == 0);
+
+            /* M6: Older DPU (state_ready=false, dpu_ubwc_ready=true) refuses UBWP/UBWR/UBWI cleanly. */
+            g_ubwc_state_ready = false;
+            g_ubwc_ready = true;
+            auto ubwpOld = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 20u);
+            auto ubwrOld = makeUbwTag("UBWR", pAnchor.handle, 20u);
+            auto ubwiOld = makeUbwTag("UBWI", pAnchor.handle, 20u);
+            CHECK(client.setMetadata(&ubwpOld) == kIOReturnUnsupported);
+            CHECK(client.setMetadata(&ubwrOld) == kIOReturnUnsupported);
+            CHECK(client.setMetadata(&ubwiOld) == kIOReturnUnsupported);
+            g_ubwc_state_ready = true;
+
+            /* m3: Malformed lengths for ALL reserved metadata magics are rejected before generic fallback. */
+            auto checkBadLen = [&](const char tag[4], uint32_t badLen) {
+                NativeAdrenoAbiMetadata m{};
+                m.handle = pAnchor.handle;
+                m.bytes = badLen;
+                std::memcpy(m.text, tag, 4);
+                CHECK(client.setMetadata(&m) == kIOReturnBadArgument);
+            };
+            checkBadLen("UBWP", 35u);
+            checkBadLen("UBWP", 12u);
+            checkBadLen("UBWR", 11u);
+            checkBadLen("UBWR", 13u);
+            checkBadLen("UBWI", 11u);
+            checkBadLen("UBWI", 13u);
+            checkBadLen("UBWC", 27u);
+            checkBadLen("DPUQ", 5u);
+            checkBadLen("UBW0", 5u);
+            checkBadLen("UBW4", 19u);
+
+            /* B3: Same-gen (gen=1) cross-client collision + same-owner gen reuse with different backing. */
+            {
+                NativeAdrenoUserClient clientB;
+                CHECK(clientB.open(NativeAdrenoAbiVersion, &vm, &submit, &ring, 44, 40) == kIOReturnSuccess);
+                CHECK(clientB.setScope(NativeAdrenoQueueRange, 0, 0) == kIOReturnSuccess);
+                NativeAdrenoAbiBoAllocReply bAnchor{}, bComp{};
+                fixture.next_physical = 0x64000000; /* same anchor PA as pAnchor */
+                impReq.address = 0x3a000000; impReq.bytes = 16384;
+                CHECK(clientB.importBo(&impReq, task, &bAnchor) == kIOReturnSuccess);
+                fixture.next_physical = 0x69000000;
+                impReq.address = 0x3b000000; impReq.bytes = 16384;
+                CHECK(clientB.importBo(&impReq, task, &bComp) == kIOReturnSuccess);
+
+                auto aPair = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 1u);
+                CHECK(client.setMetadata(&aPair) == kIOReturnSuccess);
+                CHECK(g_ubwc_state.size() == 1u && !g_ubwc_state[0].ready);
+
+                /* Same-owner gen=1 reuse with a different companion descriptor is rejected. */
+                auto aReuse = makeUbwp(pAnchor.handle, pComp2.handle, 16384u, 1u);
+                CHECK(client.setMetadata(&aReuse) == kIOReturnBadArgument);
+
+                /* Client B cannot hijack or overwrite A's active gen=1 pair. */
+                auto bPair = makeUbwp(bAnchor.handle, bComp.handle, 16384u, 1u);
+                CHECK(clientB.setMetadata(&bPair) == kIOReturnNoResources);
+                g_owned_commit_calls = 0; g_owned_invalidate_calls = 0;
+                auto bCommit = makeUbwTag("UBWR", bAnchor.handle, 1u);
+                auto bInval = makeUbwTag("UBWI", bAnchor.handle, 1u);
+                CHECK(clientB.setMetadata(&bCommit) == kIOReturnNotFound && g_owned_commit_calls == 0);
+                CHECK(clientB.setMetadata(&bInval) == kIOReturnNotFound && g_owned_invalidate_calls == 0);
+                CHECK(g_ubwc_state.size() == 1u && !g_ubwc_state[0].ready);
+
+                /* After A invalidates gen=1 and B pairs gen=1, A's stale UBWR/UBWI(gen=1) cannot touch B. */
+                auto aInval = makeUbwTag("UBWI", pAnchor.handle, 1u);
+                auto aCommit = makeUbwTag("UBWR", pAnchor.handle, 1u);
+                CHECK(client.setMetadata(&aInval) == kIOReturnSuccess && g_ubwc_state.empty());
+                CHECK(clientB.setMetadata(&bPair) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                g_owned_commit_calls = 0; g_owned_invalidate_calls = 0;
+                CHECK(client.setMetadata(&aCommit) == kIOReturnNotFound && g_owned_commit_calls == 0);
+                CHECK(client.setMetadata(&aInval) == kIOReturnNotFound && g_owned_invalidate_calls == 0);
+                CHECK(g_ubwc_state.size() == 1u && !g_ubwc_state[0].ready);
+                CHECK(clientB.setMetadata(&bCommit) == kIOReturnSuccess && g_ubwc_state[0].ready);
+                CHECK(clientB.setMetadata(&bInval) == kIOReturnSuccess && g_ubwc_state.empty());
+
+                /* R2 M8: B (no local pair on anchor X) sends UBW0 -> A's owned pair survives; A's UBWI then succeeds
+                 * and clears A's local companion metadata. */
+                auto aPair2 = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 2u);
+                CHECK(client.setMetadata(&aPair2) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                NativeAdrenoAbiMetadata bUbw0{};
+                bUbw0.handle = bAnchor.handle; bUbw0.bytes = 4u; std::memcpy(bUbw0.text, "UBW0", 4);
+                g_cleared_anchor_calls = 0;
+                CHECK(clientB.setMetadata(&bUbw0) == kIOReturnSuccess && g_cleared_anchor_calls == 1u);
+                CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 2u && g_ubwc_state[0].owner != 0u);
+                getReq.handle = pComp1.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 12u &&
+                      std::memcmp(outMeta.text, "UBWP", 4) == 0);
+                auto aInval2 = makeUbwTag("UBWI", pAnchor.handle, 2u);
+                CHECK(client.setMetadata(&aInval2) == kIOReturnSuccess && g_ubwc_state.empty());
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+
+                /* R2 M8: a failed owned invalidation (registry entry already gone) reconciles local state only and
+                 * never falls through to an anchor-wide removal that would erase another owner's successor. */
+                auto aPair3 = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 3u);
+                CHECK(client.setMetadata(&aPair3) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                g_ubwc_state.clear();                          /* registry lost A's entry (e.g. DPU reset) */
+                g_ubwc_state.push_back({999u, 0x64000000u, reinterpret_cast<void *>(0x1234), 0x77000000u, 16384u, 1280u, 720u, 5120u, 7u, true});
+                g_cleared_anchor_calls = 0; g_cleared_companion_calls = 0;
+                auto aInval3 = makeUbwTag("UBWI", pAnchor.handle, 3u);
+                CHECK(client.setMetadata(&aInval3) == kIOReturnNotFound);
+                CHECK(g_cleared_anchor_calls == 0u && g_cleared_companion_calls == 0u);
+                CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].owner == 999u);
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+                /* Same failed-invalidate path through UBW0 on an owned pair: no anchor-wide fallback. */
+                auto aPair4 = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 4u);
+                g_ubwc_state.clear();
+                CHECK(client.setMetadata(&aPair4) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                g_ubwc_state.clear();
+                g_ubwc_state.push_back({999u, 0x64000000u, reinterpret_cast<void *>(0x1234), 0x77000000u, 16384u, 1280u, 720u, 5120u, 7u, true});
+                NativeAdrenoAbiMetadata aUbw0{};
+                aUbw0.handle = pAnchor.handle; aUbw0.bytes = 4u; std::memcpy(aUbw0.text, "UBW0", 4);
+                g_cleared_anchor_calls = 0;
+                CHECK(client.setMetadata(&aUbw0) == kIOReturnSuccess && g_cleared_anchor_calls == 0u);
+                CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].owner == 999u);
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+                g_ubwc_state.clear();
+
+                /* Legacy ownerId == 0 "UBWC" pair is still removed by UBW0. */
+                NativeAdrenoAbiMetadata legacy{};
+                legacy.handle = pAnchor.handle; legacy.bytes = 28u;
+                std::memcpy(legacy.text, "UBWC", 4);
+                std::memcpy(legacy.text + 4, &pSmall.handle, sizeof(pSmall.handle));
+                uint32_t legacyDims[4] = { 64u, 16u, 256u, 4096u };
+                std::memcpy(legacy.text + 12, legacyDims, sizeof(legacyDims));
+                CHECK(client.setMetadata(&legacy) == kIOReturnSuccess && g_ubwc_state.size() == 1u && g_ubwc_state[0].owner == 0u);
+                CHECK(client.setMetadata(&aUbw0) == kIOReturnSuccess && g_ubwc_state.empty());
+
+                CHECK(clientB.releaseAll(nullptr, 0) == kIOReturnBadArgument);
+                NativeAdrenoRingClock clkB{ nullptr, [](void *) -> uint64_t { return 0; }, nullptr };
+                CHECK(clientB.releaseAll(&clkB, 1000) == kIOReturnSuccess);
+            }
+
+            /* M8: (1) UBW0 clears companion metadata + registry, (2) anchor-first freeBo clears companion metadata + registry,
+             * (3) companion-first freeBo clears anchor pairing fields + registry. */
+            {
+                auto pUbw0 = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 30u);
+                CHECK(client.setMetadata(&pUbw0) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                NativeAdrenoAbiMetadata u0{};
+                u0.handle = pAnchor.handle; u0.bytes = 4u; std::memcpy(u0.text, "UBW0", 4);
+                CHECK(client.setMetadata(&u0) == kIOReturnSuccess && g_ubwc_state.empty());
+                getReq.handle = pComp1.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+
+                /* Anchor-first freeBo(). */
+                NativeAdrenoAbiBoAllocReply tmpAnchor{};
+                fixture.next_physical = 0x6a000000;
+                impReq.address = 0x3c000000; impReq.bytes = 16384;
+                CHECK(client.importBo(&impReq, task, &tmpAnchor) == kIOReturnSuccess);
+                auto pTmp = makeUbwp(tmpAnchor.handle, pComp1.handle, 16384u, 31u);
+                CHECK(client.setMetadata(&pTmp) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                NativeAdrenoAbiBoFree freeAnchor{ tmpAnchor.handle };
+                CHECK(client.freeBo(&freeAnchor) == kIOReturnSuccess && g_ubwc_state.empty());
+                getReq.handle = pComp1.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+
+                /* Companion-first freeBo() clears anchor fields so subsequent UBWR/UBWI hit zero hook calls. */
+                auto ubwp3 = makeUbwp(pAnchor.handle, pComp2.handle, 16384u, 13u);
+                CHECK(client.setMetadata(&ubwp3) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                g_owned_invalidate_calls = 0;
+                NativeAdrenoAbiBoFree freeComp2{ pComp2.handle };
+                CHECK(client.freeBo(&freeComp2) == kIOReturnSuccess);
+                CHECK(g_owned_invalidate_calls == 1u && g_ubwc_state.empty());
+                g_owned_commit_calls = 0; g_owned_invalidate_calls = 0;
+                auto afterCommit = makeUbwTag("UBWR", pAnchor.handle, 13u);
+                auto afterInval = makeUbwTag("UBWI", pAnchor.handle, 13u);
+                CHECK(client.setMetadata(&afterCommit) == kIOReturnNotFound && g_owned_commit_calls == 0);
+                CHECK(client.setMetadata(&afterInval) == kIOReturnNotFound && g_owned_invalidate_calls == 0);
+            }
+
+            /* R3 M8: same-client duplicate anchor aliases. H1 (pAnchor) and H2 (pSamePa) import the same anchor PA. */
+            {
+                NativeAdrenoAbiBoAllocReply c2{};
+                fixture.next_physical = 0x6b000000;
+                impReq.address = 0x3d000000; impReq.bytes = 16384;
+                CHECK(client.importBo(&impReq, task, &c2) == kIOReturnSuccess);
+                g_ubwc_state.clear();
+                auto h1c1 = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 40u);
+                CHECK(client.setMetadata(&h1c1) == kIOReturnSuccess && g_ubwc_state.size() == 1u);
+                /* Second alias handle is refused before the registry hook runs (no displacement of H1's pair). */
+                auto h2c2 = makeUbwp(pSamePa.handle, c2.handle, 16384u, 41u);
+                CHECK(client.setMetadata(&h2c2) == kIOReturnBusy);
+                NativeAdrenoAbiMetadata h2legacy{};
+                h2legacy.handle = pSamePa.handle; h2legacy.bytes = 28u;
+                std::memcpy(h2legacy.text, "UBWC", 4);
+                std::memcpy(h2legacy.text + 4, &c2.handle, sizeof(c2.handle));
+                uint32_t h2dims[4] = { 1280u, 720u, 5120u, 16384u };
+                std::memcpy(h2legacy.text + 12, h2dims, sizeof(h2dims));
+                CHECK(client.setMetadata(&h2legacy) == kIOReturnBusy);
+                CHECK(g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 40u && !g_ubwc_state[0].ready);
+                getReq.handle = c2.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+                getReq.handle = pComp1.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 12u &&
+                      std::memcmp(outMeta.text, "UBWP", 4) == 0);
+                /* H1's pair stays valid: commit succeeds. */
+                auto h1commit = makeUbwTag("UBWR", pAnchor.handle, 40u);
+                CHECK(client.setMetadata(&h1commit) == kIOReturnSuccess && g_ubwc_state[0].ready);
+                /* After H1 is unpaired, H2 registers cleanly and C1 is reusable. */
+                auto h1inval = makeUbwTag("UBWI", pAnchor.handle, 40u);
+                CHECK(client.setMetadata(&h1inval) == kIOReturnSuccess && g_ubwc_state.empty());
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+                CHECK(client.setMetadata(&h2c2) == kIOReturnSuccess && g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 41u);
+                CHECK(client.setMetadata(&h1c1) == kIOReturnBusy); /* H1 is now the second alias */
+                auto h2c1 = makeUbwp(pSamePa.handle, pComp1.handle, 16384u, 42u);
+                CHECK(client.setMetadata(&h2c1) == kIOReturnSuccess && g_ubwc_state.size() == 1u && g_ubwc_state[0].gen == 42u);
+                getReq.handle = c2.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+                getReq.handle = pComp1.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 12u);
+                auto h2inval = makeUbwTag("UBWI", pSamePa.handle, 42u);
+                CHECK(client.setMetadata(&h2inval) == kIOReturnSuccess && g_ubwc_state.empty());
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess && outMeta.bytes == 0u);
+                NativeAdrenoAbiBoFree freeC2{ c2.handle };
+                CHECK(client.freeBo(&freeC2) == kIOReturnSuccess);
+            }
+
+            /* 9. Read-only 28-byte "UBWQ" companion-readiness query (M13-A cross-process verification). */
+            {
+                auto makeUbwq = [](uint64_t anchor, uint64_t comp, uint32_t m0, uint32_t m1, uint32_t m2, uint32_t bytes) {
+                    NativeAdrenoAbiMetadata m{};
+                    m.handle = anchor; m.bytes = 28u;
+                    std::memcpy(m.text, "UBWQ", 4);
+                    std::memcpy(m.text + 4, &comp, sizeof(comp));
+                    uint32_t dims[4] = { m0, m1, m2, bytes };
+                    std::memcpy(m.text + 12, dims, sizeof(dims));
+                    return m;
+                };
+
+                /* Malformed lengths rejected before generic storage fallback. */
+                checkBadLen("UBWQ", 4u);
+                checkBadLen("UBWQ", 12u);
+                checkBadLen("UBWQ", 27u);
+                checkBadLen("UBWQ", 29u);
+
+                /* Validation failures: non-imported anchor/comp, self, same-PA, oversized meta[3]. */
+                g_ubwc_state_ready = true;
+                g_ubwc_ready = true;
+                auto qOwnedAnchor = makeUbwq(ownedRep.handle, pComp1.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(client.setMetadata(&qOwnedAnchor) == kIOReturnBadArgument);
+                auto qOwnedComp = makeUbwq(pAnchor.handle, ownedRep.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(client.setMetadata(&qOwnedComp) == kIOReturnBadArgument);
+                auto qSelf = makeUbwq(pAnchor.handle, pAnchor.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(client.setMetadata(&qSelf) == kIOReturnBadArgument);
+                auto qSamePa = makeUbwq(pAnchor.handle, pSamePa.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(client.setMetadata(&qSamePa) == kIOReturnBadArgument);
+                auto qOversized = makeUbwq(pAnchor.handle, pSmall.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(client.setMetadata(&qOversized) == kIOReturnBadArgument);
+                auto qMissingComp = makeUbwq(pAnchor.handle, 999999u, 1280u, 720u, 5120u, 16384u);
+                CHECK(client.setMetadata(&qMissingComp) == kIOReturnBadArgument);
+
+                /* Capability / DPU readiness gates -> kIOReturnUnsupported. */
+                auto qGoodA = makeUbwq(pAnchor.handle, pComp1.handle, 1280u, 720u, 5120u, 16384u);
+                g_ubwc_state_ready = false; g_ubwc_ready = true;
+                CHECK(client.setMetadata(&qGoodA) == kIOReturnUnsupported);
+                g_ubwc_state_ready = true; g_ubwc_ready = false;
+                CHECK(client.setMetadata(&qGoodA) == kIOReturnUnsupported);
+                g_ubwc_ready = true;
+
+                /* Client A registers Pending companion (UBWP) -> UBWQ must return NotFound before UBWR. */
+                g_ubwc_state.clear();
+                auto qPairA = makeUbwp(pAnchor.handle, pComp1.handle, 16384u, 50u);
+                CHECK(client.setMetadata(&qPairA) == kIOReturnSuccess);
+                CHECK(client.setMetadata(&qGoodA) == kIOReturnNotFound);
+
+                /* Second client (Client B, e.g. WindowServer) imports anchor + read-only companion BO + wrong-PA RO BO. */
+                NativeAdrenoUserClient clientB;
+                CHECK(clientB.open(NativeAdrenoAbiVersion, &vm, &submit, &ring, 44, 40) == kIOReturnSuccess);
+                CHECK(clientB.setScope(NativeAdrenoQueueRange, 0, 0) == kIOReturnSuccess);
+                NativeAdrenoAbiBoAllocReply bAnchor{}, bCompRo{}, bWrongCompRo{};
+                fixture.next_physical = 0x64000000; /* pAnchor PA */
+                impReq.address = 0x3e000000; impReq.bytes = 16384;
+                CHECK(clientB.importBo(&impReq, task, &bAnchor) == kIOReturnSuccess);
+
+                /* write_protected_imports fails the initial InOut prepare() after advancing fixture.next_physical by
+                 * (2*bytes + 0x10000), then retries Out (read-only) at the advanced address; pre-offset so bCompRo
+                 * lands at the exact physical address of pComp1. */
+                fixture.write_protected_imports = true;
+                const uint64_t comp1Pa = client.memoryOf(pComp1.handle)->spans()[0].physical;
+                fixture.next_physical = comp1Pa - (2u * 16384u + 0x10000u);
+                impReq.address = 0x3f000000; impReq.bytes = 16384;
+                CHECK(clientB.importBo(&impReq, task, &bCompRo) == kIOReturnSuccess);
+                CHECK(clientB.memoryOf(bCompRo.handle) && clientB.memoryOf(bCompRo.handle)->readOnly());
+                CHECK(clientB.memoryOf(bCompRo.handle)->spans()[0].physical == comp1Pa);
+
+                fixture.next_physical = 0x6c000000; /* different PA */
+                impReq.address = 0x40000000; impReq.bytes = 16384;
+                CHECK(clientB.importBo(&impReq, task, &bWrongCompRo) == kIOReturnSuccess);
+                CHECK(clientB.memoryOf(bWrongCompRo.handle) && clientB.memoryOf(bWrongCompRo.handle)->readOnly());
+                fixture.write_protected_imports = false;
+
+                /* Attach user metadata on Client B's BOs to verify UBWQ mutates zero BO metadata. */
+                NativeAdrenoAbiMetadata bMeta{};
+                bMeta.handle = bAnchor.handle; bMeta.bytes = 4u; std::memcpy(bMeta.text, "BANC", 4);
+                CHECK(clientB.setMetadata(&bMeta) == kIOReturnSuccess);
+                bMeta.handle = bCompRo.handle; bMeta.bytes = 4u; std::memcpy(bMeta.text, "ROCP", 4);
+                CHECK(clientB.setMetadata(&bMeta) == kIOReturnSuccess);
+
+                /* Pending companion still NotFound from Client B with RO companion BO. */
+                auto qGoodB = makeUbwq(bAnchor.handle, bCompRo.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(clientB.setMetadata(&qGoodB) == kIOReturnNotFound);
+
+                /* Commit on Client A (UBWR) -> Client B RO UBWQ succeeds! */
+                auto qCommitA = makeUbwTag("UBWR", pAnchor.handle, 50u);
+                CHECK(client.setMetadata(&qCommitA) == kIOReturnSuccess);
+                CHECK(clientB.setMetadata(&qGoodB) == kIOReturnSuccess);
+                CHECK(client.setMetadata(&qGoodA) == kIOReturnSuccess);
+
+                /* Mismatched layout (m0/m1/m2/bytes) or wrong companion PA -> NotFound. */
+                auto qBadM0 = makeUbwq(bAnchor.handle, bCompRo.handle, 1281u, 720u, 5120u, 16384u);
+                auto qBadM1 = makeUbwq(bAnchor.handle, bCompRo.handle, 1280u, 721u, 5120u, 16384u);
+                auto qBadM2 = makeUbwq(bAnchor.handle, bCompRo.handle, 1280u, 720u, 5121u, 16384u);
+                auto qBadBytes = makeUbwq(bAnchor.handle, bCompRo.handle, 1280u, 720u, 5120u, 8192u);
+                auto qWrongComp = makeUbwq(bAnchor.handle, bWrongCompRo.handle, 1280u, 720u, 5120u, 16384u);
+                CHECK(clientB.setMetadata(&qBadM0) == kIOReturnNotFound);
+                CHECK(clientB.setMetadata(&qBadM1) == kIOReturnNotFound);
+                CHECK(clientB.setMetadata(&qBadM2) == kIOReturnNotFound);
+                CHECK(clientB.setMetadata(&qBadBytes) == kIOReturnNotFound);
+                CHECK(clientB.setMetadata(&qWrongComp) == kIOReturnNotFound);
+
+                /* Verify zero metadata mutation on Client A and Client B BOs. */
+                getReq.handle = pAnchor.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess &&
+                      outMeta.bytes == 4u && std::memcmp(outMeta.text, "ANCH", 4) == 0);
+                getReq.handle = pComp1.handle;
+                CHECK(client.getMetadata(&getReq, &outMeta) == kIOReturnSuccess &&
+                      outMeta.bytes == 12u && std::memcmp(outMeta.text, "UBWP", 4) == 0);
+                NativeAdrenoAbiMetadata bGetReq{ bAnchor.handle, NativeAdrenoAbiMetadataBytes, 0, {} };
+                CHECK(clientB.getMetadata(&bGetReq, &outMeta) == kIOReturnSuccess &&
+                      outMeta.bytes == 4u && std::memcmp(outMeta.text, "BANC", 4) == 0);
+                bGetReq.handle = bCompRo.handle;
+                CHECK(clientB.getMetadata(&bGetReq, &outMeta) == kIOReturnSuccess &&
+                      outMeta.bytes == 4u && std::memcmp(outMeta.text, "ROCP", 4) == 0);
+
+                /* After UBWI on Client A -> Client B's UBWQ returns NotFound. */
+                auto qInvalA = makeUbwTag("UBWI", pAnchor.handle, 50u);
+                CHECK(client.setMetadata(&qInvalA) == kIOReturnSuccess);
+                CHECK(clientB.setMetadata(&qGoodB) == kIOReturnNotFound);
+                CHECK(client.setMetadata(&qGoodA) == kIOReturnNotFound);
+
+                NativeAdrenoRingClock clkB{ nullptr, [](void *) -> uint64_t { return 0; }, nullptr };
+                CHECK(clientB.releaseAll(&clkB, 1000) == kIOReturnSuccess);
+            }
+        }
 
         NativeAdrenoRingClock clk{ nullptr, [](void *) -> uint64_t { return 0; }, nullptr };
         CHECK(client.releaseAll(&clk, 1000) == kIOReturnSuccess);

@@ -1104,8 +1104,11 @@ extern "C" bool native_adreno_surface_fences(const NativeAdrenoScanoutSurface *k
     IOLockUnlock(g.lock);
     return ok;
 }
+static_assert(uint32_t(kIOReturnAborted) == uint32_t(NativeAdrenoScanoutCancelStatus),
+              "NativeAdrenoScanoutCancelStatus must match kIOReturnAborted");
 struct ScanoutTimeoutLog {
     bool valid = false;
+    bool cancelled = false;
     uint32_t method = 0u;
     uint64_t key = 0u;
     uint32_t elapsed_us = 0u;
@@ -1115,7 +1118,7 @@ struct ScanoutTimeoutLog {
     uint32_t count = 0u;
 };
 static void recordScanoutTimeout(volatile uint32_t *stats,uint32_t method,uint64_t key,uint64_t startAbs,
-    uint64_t nowAbs,bool sawWake,const NativeAdrenoDisplayWakeInfo &info,ScanoutTimeoutLog *out)
+    uint64_t nowAbs,bool sawWake,bool cancelled,const NativeAdrenoDisplayWakeInfo &info,ScanoutTimeoutLog *out)
 {
     const uint32_t elapsed=microseconds(startAbs,nowAbs);
     uint32_t prev=__atomic_load_n(stats+3,__ATOMIC_RELAXED);
@@ -1123,6 +1126,7 @@ static void recordScanoutTimeout(volatile uint32_t *stats,uint32_t method,uint64
     const uint32_t timeouts=__atomic_add_fetch(stats+2,1u,__ATOMIC_RELAXED);
     if(out && (timeouts<=8u || (timeouts&(timeouts-1u))==0u)) {
         out->valid=true;
+        out->cancelled=cancelled;
         out->method=method;
         out->key=key;
         out->elapsed_us=elapsed;
@@ -1178,8 +1182,10 @@ static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient 
         bool sawWake=false;
         const uint64_t deadline=waitState.nextDeadlineAbs(now,wakeInfo,&sawWake);
         if(!deadline) {
-            recordScanoutTimeout(stats,method,key,waitState.startAbs,now,sawWake,wakeInfo,timeoutLog);
-            return kIOReturnTimeout;
+            const bool cancelled=waitState.displayCancelled();
+            recordScanoutTimeout(stats,method,key,waitState.startAbs,now,sawWake,cancelled,wakeInfo,timeoutLog);
+            /* Pre-submit rejection only (client->dispatch() returned kIOReturnBusy; zero new GPU fence issued). */
+            return cancelled?kIOReturnAborted:kIOReturnTimeout;
         }
         /* Reacquire g.lock after every single bounded slice (<=250 ms) so live/client invalidation is checked. */
         unlockTimed(lockWait);
@@ -1202,8 +1208,12 @@ static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient 
         if(!busy)continue;
         wakeInfo=sampleDisplayWakeInfo();
         if(!waitState.nextDeadlineAbs(after,wakeInfo,&sawWake)) {
-            recordScanoutTimeout(stats,method,key,waitState.startAbs,after,sawWake,wakeInfo,timeoutLog);
-            return kIOReturnTimeout;
+            /* Re-sample busy and client liveness after g.lock reacquisition so a concurrent release retries. */
+            if(!live || !client)return kIOReturnNotReady;
+            if(!native_adreno_scanout_busy(key))continue;
+            const bool cancelled=waitState.displayCancelled();
+            recordScanoutTimeout(stats,method,key,waitState.startAbs,after,sawWake,cancelled,wakeInfo,timeoutLog);
+            return cancelled?kIOReturnAborted:kIOReturnTimeout;
         }
     }
 }
@@ -1399,9 +1409,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         dispatched=mach_absolute_time();
         unlockTimed(lockWait);
         if(timeoutLog.valid)
-            IOLog("[gpu scanout wait timeout] method=%u key=0x%llx elapsed_us=%u saw_wake=%u wake_state=%u wake_gen=%u count=%u\n",
+            IOLog("[gpu scanout wait timeout] method=%u key=0x%llx elapsed_us=%u saw_wake=%u wake_state=%u wake_gen=%u cancelled=%u count=%u\n",
                   timeoutLog.method,(unsigned long long)timeoutLog.key,timeoutLog.elapsed_us,
-                  timeoutLog.saw_wake,timeoutLog.wake_state,timeoutLog.wake_gen,timeoutLog.count);
+                  timeoutLog.saw_wake,timeoutLog.wake_state,timeoutLog.wake_gen,
+                  timeoutLog.cancelled?1u:0u,timeoutLog.count);
         if(is_submit &&
            !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
            &sheng_sched_note_gpu_client_thread)

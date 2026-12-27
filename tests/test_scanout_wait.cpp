@@ -38,7 +38,8 @@ static bool simDispatch(
     const std::function<int(uint64_t now, uint64_t deadline)> &sleepResult,
     uint64_t *endMsOut,
     int *waitersOut,
-    const char **outcomeOut)
+    const char **outcomeOut,
+    const std::function<bool(uint64_t)> &busyAfterLock = nullptr)
 {
     uint64_t now = startMs;
     int waiters = 0;
@@ -63,7 +64,7 @@ static bool simDispatch(
         if (dl == 0u) {
             *endMsOut = now;
             *waitersOut = waiters;
-            *outcomeOut = "timeout";
+            *outcomeOut = ws.displayCancelled() ? "aborted" : "timeout";
             return false;
         }
         ++waiters;
@@ -84,9 +85,16 @@ static bool simDispatch(
         if (!busy) continue;
         info = wakeAt(now);
         if (!ws.nextDeadlineAbs(now, info, &sawWake)) {
+            if (!liveAt(now)) {
+                *endMsOut = now;
+                *waitersOut = waiters;
+                *outcomeOut = "not_ready";
+                return false;
+            }
+            if (busyAfterLock && !busyAfterLock(now)) continue;
             *endMsOut = now;
             *waitersOut = waiters;
-            *outcomeOut = "timeout";
+            *outcomeOut = ws.displayCancelled() ? "aborted" : "timeout";
             return false;
         }
     }
@@ -154,7 +162,7 @@ int main() {
             &end, &waiters, &outcome);
         CHECK(waiters == 0);
         CHECK(end == 250u);
-        CHECK(outcome && outcome[0] == 't');
+        CHECK(outcome && outcome[0] == 'a');
     }
 
     /* Case 5 (M3): ACTIVE -> NONE without READY gets NO grace. */
@@ -302,6 +310,71 @@ int main() {
         CHECK(std::get<0>(t) == 1u && std::get<1>(t) == 0u && std::get<2>(t) == 1u);
         const auto i = runAccounting(2);
         CHECK(std::get<0>(i) == 1u && std::get<1>(i) == 0u && std::get<2>(i) == 0u);
+    }
+
+    /* Case 14 (P3): Confirmed system-sleep cancel {done_abs=0, gen=0, CANCEL} aborts immediately with 0 ms wait. */
+    {
+        uint64_t end = 0;
+        int waiters = -1;
+        const char *outcome = nullptr;
+        simDispatch(
+            100u,
+            [](uint64_t) { return makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 0u, 0u); },
+            [](uint64_t) { return true; },
+            [](uint64_t) { return true; },
+            [](uint64_t, uint64_t dl) { CHECK(false); return dl; },
+            [](uint64_t, uint64_t) { CHECK(false); return 0; },
+            &end, &waiters, &outcome);
+        CHECK(waiters == 0);
+        CHECK(end == 100u);
+        CHECK(outcome && outcome[0] == 'a');
+
+        /* Transition ACTIVE -> system-sleep CANCEL mid-wait aborts immediately at wake slice without waiting further. */
+        ScanoutWaitState ws;
+        ws.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 4u, 0u), 250u, 250u, 1500u, 250u);
+        bool saw = true;
+        CHECK(ws.nextDeadlineAbs(50u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 0u, 0u), &saw) == 0u);
+        CHECK(!saw && ws.displayCancelled() && ws.sleepCancelled);
+
+        /* CONTENDED after system-sleep CANCEL preserves immediate abort. */
+        CHECK(ws.nextDeadlineAbs(50u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 0u);
+        CHECK(!saw && ws.displayCancelled() && ws.sleepCancelled);
+
+        /* Normal ACTIVE/READY/NONE timeouts report displayCancelled() == false. */
+        ScanoutWaitState wsNorm;
+        wsNorm.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 4u, 0u), 250u, 250u, 1500u, 250u);
+        CHECK(wsNorm.nextDeadlineAbs(1500u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 4u, 0u), &saw) == 0u);
+        CHECK(saw && !wsNorm.displayCancelled());
+        ScanoutWaitState wsNone;
+        wsNone.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_NONE, 0u, 0u), 250u, 250u, 1500u, 250u);
+        CHECK(wsNone.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_NONE, 0u, 0u), &saw) == 0u);
+        CHECK(!saw && !wsNone.displayCancelled());
+    }
+
+    /* Case 15 (P3): Lock-reacquire busy recheck catches release racing right at deadline. */
+    {
+        uint64_t end = 0;
+        int waiters = -1;
+        const char *outcome = nullptr;
+        int postLockChecks = 0;
+        bool busyFlag = true;
+        simDispatch(
+            0u,
+            [](uint64_t) { return makeInfo(NATIVE_ADRENO_DISP_WAKE_NONE, 0u, 0u); },
+            [&](uint64_t) { return busyFlag; },
+            [](uint64_t) { return true; },
+            [](uint64_t, uint64_t dl) { return dl; },
+            [](uint64_t, uint64_t) { return 0; },
+            &end, &waiters, &outcome,
+            [&](uint64_t) {
+                ++postLockChecks;
+                busyFlag = false; /* released while reacquiring g.lock at deadline */
+                return busyFlag;
+            });
+        CHECK(waiters == 0);
+        CHECK(postLockChecks == 1);
+        CHECK(end == 250u);
+        CHECK(outcome && outcome[0] == 'o');
     }
 
     std::puts("test_scanout_wait: PASS");

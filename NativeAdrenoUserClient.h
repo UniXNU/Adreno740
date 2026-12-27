@@ -30,6 +30,11 @@ class NativeAdrenoUserClient final {
         uint32_t token=0;
         uint32_t mapping_leases=0;
         uint32_t index=0;   /* its place in the chunks: token - 1 */
+        uint64_t ubwc_comp_handle=0; /* anchor: active pending/committed companion BO handle */
+        void *ubwc_comp_desc=nullptr;/* anchor: exact companion importedDescriptor() bound to ubwc_comp_gen */
+        uint64_t ubwc_comp_gen=0;    /* anchor: generation passed to "UBWP" */
+        uint64_t ubwc_anchor_handle=0;/* companion: anchor BO handle paired via "UBWP" */
+        uint64_t ubwc_anchor_pa=0;   /* companion: anchor PA paired via "UBWP" */
         char metadata[NativeAdrenoAbiMetadataBytes]{};
     };
     /* Entries in chunks of EntryChunk, allocated as the client's objects grow (a whole table per client was about 4 MiB, and every process
@@ -79,12 +84,15 @@ class NativeAdrenoUserClient final {
     NativeAdrenoSubmitManifest submit_manifest_snapshot_{};   /* Method 19 resolved snapshot, off kernel stack */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t next_handle_=1;
+    uint64_t client_owner_id_=0; /* monotonic non-zero owner ID for UBWC companion registry */
     bool open_=false;
     NativeAdrenoSystemPages *offered_pages_=nullptr,*freed_pages_=nullptr;
     Entry *find(uint64_t);
     Entry *free();
     void clear(Entry &);
     void publish(Entry &);
+    bool clearUbwcCompanionPair(Entry &anchor, bool invalidate_registry);
+    bool anchorAliasPaired(const Entry *self, uint64_t anchor_pa) const;
 public:
     /* The GPU priorities this process's Metal queues asked for: the next submission's ring (0 high, 1 low). */
     IOReturn setPriority(uint32_t foreground,uint32_t background);

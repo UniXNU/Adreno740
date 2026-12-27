@@ -7,6 +7,7 @@ extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_owned_coherent;
 extern volatile uint32_t native_adreno_import_rw_coherent;
 }
+extern "C" bool native_adreno_dpu_ubwc_ready(void) { return true; }
 static bool test_import_uncached_override = false;
 bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans, size_t count) {
     (void)spans; (void)count;
@@ -934,9 +935,12 @@ int main()
         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&full,sizeof(legacy)+1,&reply,sizeof(reply),&ringclock)==kIOReturnBadArgument);
         CHECK(rejected.size()==2 && rejected[0][0]==NativeAdrenoSubmitTransport && rejected[1][0]==NativeAdrenoSubmitTransport);
 
-        /* Weak default "UBW0" anchor unpair (no DPU9 strong override in this TU): idempotent kIOReturnSuccess,
-         * preserves existing metadata, and rejects non-imported BOs. */
+        /* Weak default "UBW0" anchor unpair + M6 older-DPU guard (dpu_ubwc_ready()==true, state_ready() weak false -> bit 4096 clear). */
         {
+            NativeAdrenoAbiParams qp{};
+            CHECK(p.client.query(&qp)==kIOReturnSuccess);
+            CHECK((qp.flags & NativeAdrenoParamsScanoutCancelReturn) != 0);
+            CHECK((qp.flags & NativeAdrenoParamsUbwcCompanionState) == 0);
             NativeAdrenoAbiMetadata setNorm{imp[0].handle,4,0,{}};
             std::memcpy(setNorm.text,"KEEP",4);
             CHECK(p.client.setMetadata(&setNorm)==kIOReturnSuccess);
