@@ -2075,6 +2075,26 @@ extern "C" IOReturn native_adreno_service_wait_writers(uint64_t first_pa,uint32_
         IOSleep(1);
     }
 }
+/* For a service whose CPU reads a surface (the video encoder's host) and that does something else in the meantime: kIOReturnBusy while a
+ * submission made before the first call may write the surface whose first page is first_pa, or has written it and is not retired (the
+ * CPU's lines of non-coherent memory are dropped at the retirement). state: NativeAdrenoSubmit::surfaceWritersLeft. Does not wait for the
+ * GPU; the driver's lock is held for one pass over the unfinished submissions. */
+extern "C" IOReturn native_adreno_service_surface_writers(uint64_t first_pa,uint32_t state[3])
+{
+    if(!first_pa || !state)return kIOReturnBadArgument;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit)return kIOReturnNotReady;
+    for(bool passed=false;;passed=true) {
+        bool finished=false;
+        IOLockLock(g.lock);
+        const bool failed=g.submit->poisoned();
+        const bool left=!failed && g.submit->surfaceWritersLeft(first_pa,state,&finished);
+        IOLockUnlock(g.lock);
+        if(failed)return kIOReturnNotReady;
+        if(!left)return kIOReturnSuccess;
+        if(!finished || passed)return kIOReturnBusy;
+        fencePass(false);   /* the GPU is through and the interrupt's pass has not come yet */
+    }
+}
 extern "C" void native_adreno_note_property_read(const char *key)
 {
     if(key && !strcmp(key,"MetalPluginName")) {

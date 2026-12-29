@@ -325,6 +325,11 @@ public:
      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
      * job with !writes_complete or zero first_pa. */
     bool surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info);
+    /* Whether a submission that may write the surface whose first page is first_pa has not been retired: its CPU lines are dropped only
+     * then. state, zero at the first call for a surface, keeps [0], [1] the newest such submission of each ring at that call, which
+     * later calls look no further than, and [2] whether one of them did not say what it writes. finished: the GPU is through with
+     * every one that is left. */
+    bool surfaceWritersLeft(uint64_t first_pa,uint32_t state[3],bool *finished);
     /* Whether the CP has still to write fence on the ring that issued it: true only for a fence a job holds (or, with one ring, one
      * that ring handed out) whose ring's fence word is below it. A fence of the other ring that is still pending does not count, unlike
      * the scanout's prefix. False for everything else (a retired or unknown fence, a poisoned object), where wait() has the answer.

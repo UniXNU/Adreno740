@@ -885,6 +885,27 @@ bool NativeAdrenoSubmit::surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,
     }
     return true;
 }
+bool NativeAdrenoSubmit::surfaceWritersLeft(uint64_t first_pa,uint32_t state[3],bool *finished)
+{
+    *finished=true;
+    uint32_t done[2]={};
+    for(unsigned i=0;i<ring_count_;++i)if(ring(i)->fenceValue(&done[i]))*finished=false;
+    const bool first=!state[0] && !state[1];
+    bool left=false;
+    for(const auto &job:jobs_) {
+        if(!job.active || job.ring>=2)continue;
+        if(!first && (!state[job.ring] || (int32_t)(job.fence-state[job.ring])>0))continue;
+        bool match=!job.writes_complete;
+        for(uint8_t k=0;k<job.write_count && !match;++k)match=job.writes[k].first_pa==first_pa;
+        if(!match)continue;
+        left=true;
+        if((int32_t)(job.fence-done[job.ring])>0)*finished=false;
+        if(!first)continue;
+        if(!job.writes_complete)state[2]=1;
+        if(!state[job.ring] || (int32_t)(job.fence-state[job.ring])>0)state[job.ring]=job.fence;
+    }
+    return left;
+}
 bool NativeAdrenoSubmit::hasAnyRetiring() const
 {
     if(!attached_)return false;
