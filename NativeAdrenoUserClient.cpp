@@ -512,7 +512,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
        request->base.reserved ||
        (request->manifest_flags & ~NativeAdrenoManifestFlagKnownMask))
         return kIOReturnBadArgument;
-    blocked_scanout_surface_=0;
+    blocked_scanout_surface_=0;manifest_surfaces_=false;blocked_surface_fence_=0;
     NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;
     memset(&snap,0,sizeof(snap));
     snap.has_manifest=(request->manifest_flags & NativeAdrenoManifestFlagHasManifest)!=0;
@@ -546,6 +546,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
             snap.reasons|=(1u<<8); /* kernel_invalid_handle */
             continue;
         }
+        manifest_surfaces_=manifest_surfaces_ || e->memory.imported();
         if((acc&2u) && !blocked_scanout_surface_ && e->memory.imported())
             blocked_scanout_surface_=native_adreno_scanout_writer(e->memory,off_bytes,len_bytes);
         snap.entries[snap.count++]={e->mapped,offset_pages,pages,acc,cpu_tag};
@@ -580,7 +581,7 @@ IOReturn NativeAdrenoUserClient::submitManifestFlex(const void *input,size_t inp
         return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitTransport,
             UINT32_MAX,0,0,input_size,expected_bytes,hdr.buffer_count,hdr.access_count);
     const bool has_cpu_tags=(hdr.manifest_flags & NativeAdrenoManifestFlagHasCpuTags)!=0;
-    blocked_scanout_surface_=0;
+    blocked_scanout_surface_=0;manifest_surfaces_=false;blocked_surface_fence_=0;
     NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;
     memset(&snap,0,sizeof(snap));
     snap.has_manifest=(hdr.manifest_flags & NativeAdrenoManifestFlagHasManifest)!=0;
@@ -605,6 +606,7 @@ IOReturn NativeAdrenoUserClient::submitManifestFlex(const void *input,size_t inp
             snap.reasons|=(1u<<8); /* kernel_invalid_handle */
             continue;
         }
+        manifest_surfaces_=manifest_surfaces_ || e->memory.imported();
         if((acc&2u) && !blocked_scanout_surface_ && e->memory.imported())
             blocked_scanout_surface_=native_adreno_scanout_writer(e->memory,off_bytes,len_bytes);
         snap.entries[snap.count++]={e->mapped,a.offset_pages,pages,acc,cpu_tag};
@@ -679,6 +681,16 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmitScoped *
     submit_->nextIsCompositor(stats_slot_==0);
     submit_->nextPriority(submitPriority());
     submit_->nextRole(task_get_gpu_role(current_task()));
+    /* A submission without a complete manifest does not say what it reaches. */
+    const bool surfaces=manifest?manifest_surfaces_ || !manifest->complete:import_count || !scoped_imports;
+    Queue &queue=queues_[request->queue];
+    queue.surfaces=queue.surfaces || surfaces;
+    submit_->nextSurfaces(queue.surfaces,surfaces);
+    if(manifest && surfaces && !surface_wait_over_) {
+        blocked_surface_fence_=submit_->surfaceWriter(vm_,*manifest,queue_base_+request->queue);
+        if(blocked_surface_fence_)return kIOReturnBusy;
+    }
+    surface_wait_over_=false;
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,
         queue_base_+request->queue,&fence,clock,scoped_imports,imports,import_count,manifest);
     if(status)return nativeAdrenoSubmitRejected(status,NativeAdrenoSubmitBackend,
@@ -973,7 +985,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     }
     default:return kIOReturnUnsupported;
     }
-    if(status==kIOReturnBusy && blocked_scanout_surface_ &&
+    if(status==kIOReturnBusy && (blocked_scanout_surface_ || blocked_surface_fence_) &&
        (method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex))
         tally.method=UINT32_MAX;
     tally_result=status;

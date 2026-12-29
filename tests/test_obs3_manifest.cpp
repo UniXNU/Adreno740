@@ -851,11 +851,22 @@ int main()
         const uint64_t sPa1 = surfBase + 2ULL * 4096ULL;
         const uint64_t sPa2 = surfBase + 4ULL * 4096ULL;
 
-        NativeAdrenoAbiQueueReply q0{}, q1{};
+        NativeAdrenoAbiQueueReply q0{}, q1{}, q2{};
         CHECK(p11.client.createQueue(&q0) == kIOReturnSuccess);
         CHECK(p11.client.createQueue(&q1) == kIOReturnSuccess);
+        CHECK(p11.client.createQueue(&q2) == kIOReturnSuccess);
 
-        /* 11a: Submit App job on ring=1 writing unrelated appB (priority=2 -> low -> ring=1). */
+        /* A low job of its own memory takes ring=1, and its queue's next jobs follow it there while it runs. */
+        NativeAdrenoAbiSubmitManifest mOwn{};
+        mOwn.base.queue = q1.queue; mOwn.base.buffer_count = 1;
+        mOwn.base.buffers[0] = {ib11.handle, 0x800000, 16};
+        mOwn.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete | NativeAdrenoManifestFlagHasCpuTags;
+        NativeAdrenoAbiSubmitReply repOwn{};
+        CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mOwn, sizeof(mOwn), &repOwn, sizeof(repOwn), &ringclock) == kIOReturnSuccess);
+        CHECK(repOwn.fence == 1);
+
+        /* 11a: Submit App job on ring=1 writing unrelated appB. */
         NativeAdrenoAbiSubmitManifest mApp{};
         mApp.base.queue = q1.queue; mApp.base.buffer_count = 1;
         mApp.base.buffers[0] = {ib11.handle, 0x800000, 16};
@@ -863,9 +874,8 @@ int main()
         mApp.manifest_seq = 1; mApp.access_count = 1;
         mApp.accesses[0] = {appB, 0, makePagesFlags(3, NativeAdrenoAccessFlagWrite), 0};
         NativeAdrenoAbiSubmitReply repApp{};
-        CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess); /* low -> ring 1 */
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mApp, sizeof(mApp), &repApp, sizeof(repApp), &ringclock) == kIOReturnSuccess);
-        CHECK(repApp.fence == 1);
+        CHECK(repApp.fence == 2);
 
         /* 11b: Submit WS job on ring=0 writing scanout surface S (priority=0 -> high -> ring=0). */
         NativeAdrenoAbiSubmitManifest mWs{};
@@ -877,22 +887,22 @@ int main()
         NativeAdrenoAbiSubmitReply repWs{};
         CHECK(p11.client.setPriority(0, 0) == kIOReturnSuccess); /* high -> ring 0 */
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repWs, sizeof(repWs), &ringclock) == kIOReturnSuccess);
-        CHECK(repWs.fence == 2);
+        CHECK(repWs.fence == 3);
 
-        /* Query for surface S while both jobs are pending: ring=0 target=2, ring=1 target=0 (NOT blocked by appB!). */
+        /* Query for surface S while both jobs are pending: ring=0 target=3, ring=1 target=0 (NOT blocked by appB!). */
         NativeAdrenoSurfaceFenceInfo sfi{};
         CHECK(p11.execbuf.surfaceFenceProgress(sPa0, sPa1, sPa2, &sfi));
-        CHECK(sfi.global_submitted == 2 && sfi.global_retired == 0);
-        CHECK(sfi.surf_target[0] == 2 && sfi.surf_target[1] == 0);
+        CHECK(sfi.global_submitted == 3 && sfi.global_retired == 0);
+        CHECK(sfi.surf_target[0] == 3 && sfi.surf_target[1] == 0);
         CHECK((sfi.flags & (1u << 0)) == 0); /* no fallback */
         CHECK((sfi.flags & (1u << 1)) != 0 && (sfi.flags & (1u << 2)) == 0);
 
-        /* Now ring=0 completes fence 2 while ring=1 (fence 1) is STILL running:
-         * global_retired stays 0 (< 2), yet surface S has ring_done[0] >= surf_target[0] and surf_target[1]==0! */
-        fencemem[1] = 2;
+        /* Now ring=0 completes fence 3 while ring=1 (fence 1) is STILL running:
+         * global_retired stays 0 (< 3), yet surface S has ring_done[0] >= surf_target[0] and surf_target[1]==0! */
+        fencemem[1] = 3;
         CHECK(p11.execbuf.surfaceFenceProgress(sPa0, sPa1, sPa2, &sfi));
         CHECK(sfi.global_retired == 0);
-        CHECK(sfi.ring_done[0] == 2 && sfi.ring_done[1] == 0);
+        CHECK(sfi.ring_done[0] == 3 && sfi.ring_done[1] == 0);
         CHECK(sfi.surf_target[0] == 0 && sfi.surf_target[1] == 0);
 
         /* 11c: Cross-ring write to surfS on ring=1 (matched via last_pa too) -> must capture surf_target[1]! */
@@ -901,28 +911,48 @@ int main()
         NativeAdrenoAbiSubmitReply repCross{};
         CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mApp, sizeof(mApp), &repCross, sizeof(repCross), &ringclock) == kIOReturnSuccess);
-        CHECK(repCross.fence == 3);
+        CHECK(repCross.fence == 4);
         CHECK(p11.execbuf.surfaceFenceProgress(0x99999000ULL, 0ULL, sPa2, &sfi));
-        CHECK(sfi.surf_target[1] == 3 && (sfi.flags & (1u << 2)) != 0);
+        CHECK(sfi.surf_target[1] == 4 && (sfi.flags & (1u << 2)) != 0);
+
+        /* A ring=0 job that reads surfS waits for that writer: a compositor would show the surface before the frame is in it. */
+        mWs.manifest_seq = 4;
+        mWs.accesses[0] = {surfS, 0, makePagesFlags(3, NativeAdrenoAccessFlagRead), 0};
+        CHECK(p11.client.setPriority(0, 0) == kIOReturnSuccess);
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repWs, sizeof(repWs), &ringclock) == kIOReturnBusy);
+        CHECK(p11.client.blockedSurfaceFence() == 4 && !p11.client.blockedScanoutSurface());
 
         /* 11d: Incomplete manifest on ring=1 -> conservative fallback matches ANY surface! */
-        fence1mem[1] = 3;
+        fence1mem[1] = 4;
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repWs, sizeof(repWs), &ringclock) == kIOReturnSuccess);
+        CHECK(repWs.fence == 5);
+        fencemem[1] = 5;
         CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
+        /* q1 has reached a surface: with nothing of it on ring=1, its next job takes ring=0 at any priority. */
+        CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mOwn, sizeof(mOwn), &repOwn, sizeof(repOwn), &ringclock) == kIOReturnSuccess);
+        CHECK(repOwn.fence == 6 && p11.ring.lastSubmitted() == 6);
+        fencemem[1] = 6;
+        CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
+        mOwn.base.queue = q2.queue;
+        CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mOwn, sizeof(mOwn), &repOwn, sizeof(repOwn), &ringclock) == kIOReturnSuccess);
+        CHECK(repOwn.fence == 7 && ring1.lastSubmitted() == 7);
         NativeAdrenoAbiSubmit mInc{};
-        mInc.queue = q1.queue; mInc.buffer_count = 1;
+        mInc.queue = q2.queue; mInc.buffer_count = 1;
         mInc.buffers[0] = {ib11.handle, 0x800000, 16};
         NativeAdrenoAbiSubmitReply repInc{};
         CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
         CHECK(p11.client.dispatch(NativeAdrenoMethodSubmit, &mInc, sizeof(mInc), &repInc, sizeof(repInc), &ringclock) == kIOReturnSuccess);
-        CHECK(repInc.fence == 4);
+        CHECK(repInc.fence == 8);
         CHECK(p11.execbuf.surfaceFenceProgress(0x77777000ULL, 0ULL, 0ULL, &sfi));
-        CHECK(sfi.surf_target[1] == 4 && (sfi.flags & (1u << 0)) != 0); /* fallback bit set */
+        CHECK(sfi.surf_target[1] == 8 && (sfi.flags & (1u << 0)) != 0); /* fallback bit set */
 
-        fence1mem[1] = 4;
+        fence1mem[1] = 8;
         CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
-        NativeAdrenoAbiQueue cq0{q0.queue}, cq1{q1.queue};
+        NativeAdrenoAbiQueue cq0{q0.queue}, cq1{q1.queue}, cq2{q2.queue};
         CHECK(p11.client.closeQueue(&cq0) == kIOReturnSuccess);
         CHECK(p11.client.closeQueue(&cq1) == kIOReturnSuccess);
+        CHECK(p11.client.closeQueue(&cq2) == kIOReturnSuccess);
         for (uint64_t h : {ib11.handle, surfS, appB}) {
             NativeAdrenoAbiBoFree fr{h};
             CHECK(p11.client.freeBo(&fr) == kIOReturnSuccess);

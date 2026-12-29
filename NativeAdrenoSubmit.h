@@ -148,6 +148,7 @@ private:
         NativeAdrenoWriteTarget writes[JobWriteMax]{};
         uint8_t write_count=0;
         bool writes_complete=false;   /* OPT-E1: true iff all GPU writes captured in writes[] */
+        bool surfaces=false;          /* it reaches memory other processes see (an IOSurface's), or did not say what it reaches */
         void reset() { memset(this,0,sizeof(*this)); priority=-1; }
     };
     static_assert(__is_trivially_copyable(Job), "Job::reset uses memset");
@@ -185,6 +186,8 @@ private:
     PreemptSetup preempt_setup_{};
     int32_t next_priority_=-1;    /* the Metal GPU priority of the next submission (-1: not given, the middle ring) */
     int32_t next_role_=0;         /* the GPU role of the task submitting next (only logged) */
+    bool next_first_ring_=false;  /* the next submission's queue has reached an IOSurface: it takes the first ring */
+    bool next_surfaces_=false;    /* the next submission reaches one itself */
     bool next_is_ws_=false;       /* OBS-3: true for render-server client */
     NativeAdrenoSubmitManifest pending_manifest_{}; /* off-stack scratch for obs3AuditSubmit */
     bool last_stranded_=false;
@@ -238,6 +241,7 @@ private:
     void checkDisplayWatch(bool forceWake=false);
     NativeAdrenoRing *ringOfFence(uint32_t fence) const;
     unsigned ringForPriority() const;
+    unsigned ringForNext(uint64_t queue) const;
     bool completeSwitch();
     /* The oldest job on `index` that the ring's CP has not finished (its fence beyond what that ring last wrote); null when none. */
     const Job *pendingOn(unsigned index);
@@ -281,6 +285,12 @@ private:
 public:
     /* The process the next submission comes from, for the timeline (the user client sets it before each submit). */
     void nextOwner(int32_t pid) {next_owner_=pid;}
+    /* Whether the next submission's queue has ever reached memory other processes see, and whether the submission does. The rings say
+     * nothing of each other's work, and a surface's readers are other processes' queues, so such work takes the first ring. */
+    void nextSurfaces(bool queue,bool submission) {next_first_ring_=queue || submission;next_surfaces_=submission;}
+    /* The newest unfinished submission on the ring the next one does not take that writes a surface `manifest` reaches (0: none):
+     * what msm's implicit synchronisation waits for. */
+    uint32_t surfaceWriter(const NativeAdrenoVm *vm,const NativeAdrenoSubmitManifest &manifest,uint64_t queue);
     /* The Metal GPU priority of the next submission's queue (MTLGPUPriority: 0 high, 1 normal, 2 low, 3 disabled, 4 normal-high,
      * 5 real-time; -1 not given). Only low and disabled (2, 3) go to ring 1; the rest, the unspecified included, stay on ring 0. */
     void nextPriority(int32_t priority) {next_priority_=priority>=0 && priority<=5?priority:-1;}

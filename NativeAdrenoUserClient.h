@@ -15,7 +15,7 @@
  * first and then releases the backing object; both steps must succeed.
  * Objects, queues and jobs are limited by memory and ring space only (msm's are: a fixed 4096-entry table crashed backboardd, i567). */
 class NativeAdrenoUserClient final {
-    struct Queue {uint32_t id=0;bool active=false;};
+    struct Queue {uint32_t id=0;bool active=false;bool surfaces=false;};   /* surfaces: it has reached memory other processes see */
     struct Entry {
         NativeAdrenoMemory memory;
         uint64_t handle=0;
@@ -157,10 +157,15 @@ public:
     IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
 private:
     uint64_t blocked_scanout_surface_=0;
+    bool manifest_surfaces_=false;          /* the submission reaches imported memory */
+    uint32_t blocked_surface_fence_=0;      /* the submission on the other ring that still writes a surface this one reaches */
+    bool surface_wait_over_=false;          /* its wait timed out: submit all the same */
     IOReturn submitInner(const NativeAdrenoAbiSubmitScoped *,uint32_t max_buffers,
         const NativeAdrenoSubmitManifest *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
 public:
     uint64_t blockedScanoutSurface() const {return blocked_scanout_surface_;}
+    uint32_t blockedSurfaceFence() const {return blocked_surface_fence_;}
+    void surfaceWaitOver() {surface_wait_over_=true;}
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
     IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
     IOReturn createQueue(NativeAdrenoAbiQueueReply *);
