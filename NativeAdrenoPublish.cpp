@@ -653,6 +653,7 @@ public:
     void releaseGlSurfaceState();
     IOReturn handleGlSurfaceMethod(uint32_t selector,IOExternalMethodArguments *arguments);
     bool mount(bool kernel);
+    IOReturn importDescriptor(IOMemoryDescriptor *,uint64_t *handle);
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
@@ -1970,6 +1971,72 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
     *handler=connection;
     return kIOReturnSuccess;
+}
+/* BoImport for memory a kernel service describes itself (an IOSurface's descriptor), wired outside the lock as BoImport's pages are. */
+IOReturn AGXDeviceUserClient::importDescriptor(IOMemoryDescriptor *descriptor,uint64_t *handle)
+{
+    if(handle)*handle=0;
+    if(!descriptor || !handle || owningTask_!=nullptr)return kIOReturnBadArgument;
+    IOLockLock(g.lock);
+    const uint64_t limit=live_?core_->boLimit():0;
+    const unsigned bits=live_?core_->outputBits():0;
+    IOLockUnlock(g.lock);
+    if(!limit || !bits)return kIOReturnNotReady;
+    /* The address only pairs the prepared memory with its import; nothing is read through it. */
+    static constexpr uint64_t kName=4096;
+    const NativeAdrenoAbiBoImport request{kName,descriptor->getLength()};
+    NativeAdrenoPreparedImport prepared{};
+    IOReturn status=NativeAdrenoMemory::prepareDescriptor(kernel_task,kName,descriptor,bits,(size_t)limit,&prepared);
+    NativeAdrenoAbiBoAllocReply reply{};
+    if(!status) {
+        IOLockLock(g.lock);
+        status=live_?core_->importBo(&request,kernel_task,&reply,&prepared):kIOReturnNotReady;
+        IOLockUnlock(g.lock);
+    }
+    NativeAdrenoMemory::discardImport(&prepared);
+    if(!status)*handle=reply.handle;
+    return status;
+}
+/* A connection of the kernel's own for a board service that submits GPU work (the M2M scaler). Unlike the self-test's kernel connection it has
+ * an address space and a queue range of its own, like a process's: a fault or a hang of its work costs that address space, never the
+ * ring's. It takes the ABI's methods through externalMethod() and memory through native_adreno_service_import(). Closed with clientClose(). */
+extern "C" IOReturn native_adreno_open_service_client(IOUserClient **handler)
+{
+    if(handler)*handler=nullptr;
+    if(!handler || !g.published || !g.service)return kIOReturnNotReady;
+    AGXDeviceUserClient *connection=new AGXDeviceUserClient;
+    if(!connection)return kIOReturnNoMemory;
+    if(!connection->initWithTask(kernel_task,nullptr,NativeAdrenoPluginOpenType,nullptr)) {connection->release();return kIOReturnNoResources;}
+    if(!connection->attach(g.service)) {connection->release();return kIOReturnNoResources;}
+    if(!connection->start(g.service)) {connection->detach(g.service);connection->release();return kIOReturnNoResources;}
+    if(!connection->mount(false)) {connection->detach(g.service);connection->release();return kIOReturnBusy;}
+    *handler=connection;
+    return kIOReturnSuccess;
+}
+extern "C" IOReturn native_adreno_service_import(IOUserClient *client,IOMemoryDescriptor *descriptor,uint64_t *handle)
+{
+    AGXDeviceUserClient *connection=OSDynamicCast(AGXDeviceUserClient,client);
+    return connection?connection->importDescriptor(descriptor,handle):kIOReturnBadArgument;
+}
+/* Waits until every submission made so far that may write the surface whose first page is first_pa has finished, on either ring and by any
+ * client. A service that reads a surface calls it before it submits: its own ring says nothing about the other one's work. Sleeps. */
+extern "C" IOReturn native_adreno_service_wait_writers(uint64_t first_pa,uint32_t timeout_ms)
+{
+    if(!g.published || !g.submit)return kIOReturnNotReady;
+    NativeAdrenoSurfaceFenceInfo info{};
+    IOLockLock(g.lock);
+    const bool known=g.submit->surfaceFenceProgress(first_pa,0,0,&info);
+    IOLockUnlock(g.lock);
+    if(!known)return kIOReturnNotReady;
+    for(uint32_t waited=0;;++waited) {
+        uint32_t done[2]={info.ring_done[0],info.ring_done[1]},epoch=info.recovery_epoch;
+        if(waited && !g.submit->hwRingDoneLockFree(done,&epoch))return kIOReturnNotReady;
+        bool pending=false;
+        for(unsigned i=0;i<2;++i)pending=pending || (info.surf_target[i] && int32_t(done[i]-info.surf_target[i])<0);
+        if(!pending || epoch!=info.recovery_epoch)return kIOReturnSuccess;   /* a restart replays or drops what was pending */
+        if(waited>=timeout_ms)return kIOReturnTimeout;
+        IOSleep(1);
+    }
 }
 extern "C" void native_adreno_note_property_read(const char *key)
 {

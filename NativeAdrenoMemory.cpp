@@ -403,6 +403,17 @@ static IOMemoryDescriptor *importRange(uint64_t address,size_t bytes,IODirection
 IOReturn NativeAdrenoMemory::prepareImport(void *task,uint64_t address,size_t bytes,unsigned bits,size_t budget,
     NativeAdrenoPreparedImport *out)
 {
+    return prepareRange(task,address,bytes,bits,budget,nullptr,out);
+}
+IOReturn NativeAdrenoMemory::prepareDescriptor(void *task,uint64_t address,IOMemoryDescriptor *descriptor,unsigned bits,size_t budget,
+    NativeAdrenoPreparedImport *out)
+{
+    if(!descriptor)return kIOReturnBadArgument;
+    return prepareRange(task,address,(size_t)descriptor->getLength(),bits,budget,descriptor,out);
+}
+IOReturn NativeAdrenoMemory::prepareRange(void *task,uint64_t address,size_t bytes,unsigned bits,size_t budget,
+    IOMemoryDescriptor *given,NativeAdrenoPreparedImport *out)
+{
     if(!out || out->held())return kIOReturnBadArgument;
     *out=NativeAdrenoPreparedImport{};
     out->attempted=true;
@@ -418,14 +429,16 @@ IOReturn NativeAdrenoMemory::prepareImport(void *task,uint64_t address,size_t by
     if(status!=kIOReturnSuccess)return out->status=status;
     const uint64_t limit=UINT64_C(1)<<bits;
     uint8_t pkind=0;
-    IOMemoryDescriptor *desc=importRangeRaw(address,bytes,kIODirectionInOut,task,&pkind);
+    IOMemoryDescriptor *desc=given;
+    if(given)given->retain();
+    else desc=importRangeRaw(address,bytes,kIODirectionInOut,task,&pkind);
     out->stage=14;
     if(!desc)return out->status=kIOReturnNoMemory;
     out->persistent=pkind;
     out->stage=15;
     status=desc->prepare();
     bool read_only=false;
-    if(status==kNativeAdrenoProtectionFailure) {
+    if(status==kNativeAdrenoProtectionFailure && !given) {
         desc->release();desc=nullptr;
         pkind=0;
         desc=importRangeRaw(address,bytes,kIODirectionOut,task,&pkind);

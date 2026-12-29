@@ -102,6 +102,8 @@ class NativeAdrenoMemory final {
     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
     IOReturn takeRuns(const NativeAdrenoPoolGrant *,size_t bytes,uint64_t limit);
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+    static IOReturn prepareRange(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
+        IOMemoryDescriptor *given,struct NativeAdrenoPreparedImport *out);
 public:
     NativeAdrenoMemory()=default;
     ~NativeAdrenoMemory()=default;
@@ -145,6 +147,10 @@ public:
      * prepareImport() performs the slow descriptor creation, prepare() wiring, span walk, and pmap query outside g.lock;
      * importTask() adopts a matching prepared import under g.lock, and discardImport() releases an unused one outside it. */
     static IOReturn prepareImport(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
+        struct NativeAdrenoPreparedImport *out);
+    /* The same for memory a kernel service already describes (an IOSurface's own descriptor): it is retained and wired, and importTask
+     * adopts the result under the same address, which then only names it. */
+    static IOReturn prepareDescriptor(void *task,uint64_t address,IOMemoryDescriptor *descriptor,unsigned output_bits,size_t byte_budget,
         struct NativeAdrenoPreparedImport *out);
     static void discardImport(struct NativeAdrenoPreparedImport *);
     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
