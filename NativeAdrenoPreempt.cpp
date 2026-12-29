@@ -234,6 +234,21 @@ bool NativeAdrenoPreempt::idleStuck(uint32_t *hw_wptr) const
     *hw_wptr=wptr;
     return true;
 }
+bool NativeAdrenoPreempt::parked(uint32_t *hw_wptr) const
+{
+    if(!attached_ || armed_ || doubtful_ || !hw_wptr)return false;
+    const bool temp_oob=!oob_held_ && io_.oob_acquire && io_.oob_release;
+    if(temp_oob && !io_.oob_acquire(io_.oob_cookie))return false;
+    uint32_t cntl=0,status=0,fault=0,rptr=0,wptr=0;
+    const bool ok=!io_.read32(io_.cookie,PreemptCntl,&cntl) && !(cntl&CntlStop) &&
+        !io_.read32(io_.cookie,RegRbbmStatus,&status) && !(status&~1u) &&
+        !io_.read32(io_.cookie,RegCpHwFault,&fault) && !fault &&
+        !io_.read32(io_.cookie,RegCpRbRptr,&rptr) && !io_.read32(io_.cookie,RegCpRbWptr,&wptr) && rptr==wptr;
+    if(temp_oob)io_.oob_release(io_.oob_cookie);
+    if(!ok)return false;
+    *hw_wptr=wptr;
+    return true;
+}
 bool NativeAdrenoPreempt::rearm(uint32_t cntl)
 {
     if(!attached_ || !armed_ || next_>=NativeAdrenoPreemptRingCount)return false;

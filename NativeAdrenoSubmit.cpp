@@ -59,7 +59,7 @@ extern "C" {volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
  * idle, is a job waiting for the switch, not a CP that stopped. */
 extern "C" {volatile uint32_t native_adreno_stall_ring[10];}
 extern "C" {volatile uint32_t native_adreno_switch_timeout[2][30];volatile uint32_t native_adreno_switch_timeouts;volatile uint32_t native_adreno_preempt_nudges;}
-extern "C" {volatile uint32_t native_adreno_switch_refused[8];}
+extern "C" {volatile uint32_t native_adreno_switch_refused[8];volatile uint32_t native_adreno_idle_recover[2];}
 /* 16 words of the IB at start, from 12 dwords before the dword the thread has reached (size minus what remains). */
 static void peekIb(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t remaining,volatile uint32_t *slot)
 {
@@ -1891,7 +1891,15 @@ bool NativeAdrenoSubmit::madeProgress()
 IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
 {
     if(!hung)return kIOReturnBadArgument;*hung=false;
-    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(!attached_)return kIOReturnNotReady;
+    if(poisoned_) {
+        /* The restart failed. The GPU may have finished meanwhile, or the board may be able to restart it now: recover() looks again,
+         * at growing distances. */
+        const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
+        if(!restart_failed_ || !now || now<restart_retry_at_)return kIOReturnNotReady;
+        stranded_=restart_stranded_;*hung=true;++stats_.hangs;
+        return kIOReturnSuccess;
+    }
     /* The newest submission of either ring: each ring's fence numbers rise, so the later of the two is the device's newest. */
     const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
     const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
@@ -1926,8 +1934,14 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     NativeAdrenoRing *const r=ringOfFence(last)?ringOfFence(last):ring(0);
     uint32_t fence=0;
     if(r->observeFence(last,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
-    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
+    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;wptr_rekicks_=0;return kIOReturnSuccess;}
     if(fence>=last || madeProgress())return kIOReturnSuccess;
+    /* a6xx_fenced_write repeats a write the GMU's fence dropped; the board gives up after a bounded time and leaves it to this check. */
+    if((recover_mode_&NativeAdrenoRecoverIdle) && wptr_rekicks_<WptrRekickMax && r->writePointerLost()) {
+        ++wptr_rekicks_;
+        native_adreno_idle_recover[1]=native_adreno_idle_recover[1]+1;
+        if(!r->kick())return kIOReturnSuccess;
+    }
     progress_retries_=0;++stats_.hangs;*hung=true;
     /* Where the CP stopped, before the restart clears it. */
     native_adreno_stall_hang=0;
@@ -1993,16 +2007,23 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     out->fence=hung;
     if(guilty) {
         NativeAdrenoVm *vm=guilty->vm?guilty->vm:vm_;
-        vm->noteHang(vm!=vm_);out->guilty=vm;
+        if(!restart_failed_)vm->noteHang(vm!=vm_);   /* a later look at the same hang does not count it again */
+        out->guilty=vm;
     }
     /* A hang inside a second-ring job is blamed on the second ring: it is given up (reason 4), the replay and everything after run on the first. */
     if(guilty && guilty->ring==1)markPreemptDead(4);
     recovery_info_[0]=guilty?uint32_t(guilty->ring):9;recovery_info_[1]=last0;recovery_info_[2]=last1;recovery_info_[3]=preemption()?preempt_.loaded():0;
     const uint32_t completed=stranded?fence:hung;
     out->completed=completed;
-    IOReturn status=restart(cookie,ring(0),completed);
+    /* The CP finished everything it was given and stands idle on the first ring: nothing needs a reset. Its numbering goes back to where
+     * the replay starts, and the jobs that never got a CP follow on this ring. */
+    const bool idle=(recover_mode_&NativeAdrenoRecoverIdle) && !fault_status && (!idle_rebased_ || idle_rebase_!=completed) && cpIdleOnFirstRing();
+    IOReturn status=idle?ring(0)->rebase(completed):restart(cookie,ring(0),completed);
     out->status=status;
-    if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
+    if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return restartFailed(stranded,clock);}
+    idle_rebased_=idle;idle_rebase_=completed;wptr_rekicks_=0;
+    if(idle)native_adreno_idle_recover[0]=native_adreno_idle_recover[0]+1;
+    restart_failed_=false;restart_backoff_us_=0;
     __atomic_store_n(&poisoned_,false,__ATOMIC_RELEASE);hang_fence_=hung;progress_retries_=0;
     if(guilty) {status=release(*guilty);if(status) {native_adreno_recover_trace[0]=9;native_adreno_recover_trace[1]=uint32_t(status);return status;}}
     /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
@@ -2061,6 +2082,24 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     bumpSurfaceGenOverflow();
     checkDisplayWatch(true);
     return kIOReturnSuccess;
+}
+
+bool NativeAdrenoSubmit::cpIdleOnFirstRing()
+{
+    uint32_t hw_wptr=0;
+    return preemption() && preempt_.loaded()==0 && ring(0) && !ring(0)->poisoned() &&
+        preempt_.parked(&hw_wptr) && hw_wptr==ring(0)->writePointer();
+}
+/* Submissions stay refused, but the hang check looks again (hangCheck). */
+IOReturn NativeAdrenoSubmit::restartFailed(bool stranded,const NativeAdrenoRingClock *clock)
+{
+    const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
+    if((recover_mode_&NativeAdrenoRecoverAgain) && now) {
+        restart_backoff_us_=restart_backoff_us_?restart_backoff_us_*2:RestartRetryFirstUs;
+        if(restart_backoff_us_>RestartRetryMaxUs)restart_backoff_us_=RestartRetryMaxUs;
+        restart_retry_at_=now+restart_backoff_us_;restart_failed_=true;restart_stranded_=stranded;
+    }
+    return poison();
 }
 
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {

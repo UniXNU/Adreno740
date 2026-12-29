@@ -547,6 +547,21 @@ IOReturn NativeAdrenoRing::restart(uint32_t completed)
     context_=0;reset_pending_=true;table_=0;table_pending_=false;
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoRing::rebase(uint32_t completed)
+{
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    fence_[1]=completed;fence_[RingBvFenceOffset/4]=completed;
+    if(cache_.publish(cache_.cookie,fence_,fence_bytes_))return poison();
+    seqno_=completed;completed_=completed;seed_pending_=false;
+    context_=0;reset_pending_=true;table_=0;table_pending_=false;
+    return kIOReturnSuccess;
+}
+bool NativeAdrenoRing::writePointerLost()
+{
+    uint32_t hw=0;
+    if(!attached_ || poisoned_ || !current_ || io_.read32(io_.cookie,RingWptr,&hw))return false;
+    return (hw&(uint32_t)(ring_bytes_/4-1))!=next_;
+}
 IOReturn NativeAdrenoRing::restartSecondary(uint32_t completed)
 {
     if(!attached_ || !secondary_)return kIOReturnNotReady;

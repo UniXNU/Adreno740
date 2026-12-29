@@ -94,12 +94,16 @@ struct NativeAdrenoSubmitStats {
 /* Boot argument gpu-recover, one bit each. */
 enum NativeAdrenoRecoverMode : uint32_t {
     NativeAdrenoRecoverRetrySwitch = 1u,   /* try a ring switch again that was refused before the CP was told of it */
-    NativeAdrenoRecoverAll = NativeAdrenoRecoverRetrySwitch
+    NativeAdrenoRecoverIdle = 2u,          /* replay on the first ring without a GPU restart when the CP stands idle and healthy on it */
+    NativeAdrenoRecoverAgain = 4u,         /* after a restart that failed, look again later instead of refusing everything for good */
+    NativeAdrenoRecoverAll = NativeAdrenoRecoverRetrySwitch | NativeAdrenoRecoverIdle | NativeAdrenoRecoverAgain
 };
 /* Refused ring switches: [0] all, [1] no OOB window, [2] the first ring's preemption words not read in time, [3] those words not placed,
  * [4] a restore register refused, [5] the last one's IOReturn, [6] the longest time a switch was refused before it was made (us),
  * [7] switches made after a refusal. */
 extern "C" volatile uint32_t native_adreno_switch_refused[8];
+/* [0] recoveries without a GPU restart, [1] write pointers the hang check gave again. */
+extern "C" volatile uint32_t native_adreno_idle_recover[2];
 
 class NativeAdrenoSubmit final {
 public:
@@ -195,6 +199,16 @@ private:
     uint32_t recover_mode_=NativeAdrenoRecoverAll;
     void switchRefused(uint32_t cause,IOReturn status,uint64_t now);
     void switchSettled(uint64_t now);
+    /* A write pointer the register lost is given again this often before the hang check calls the ring hung. */
+    enum : uint32_t {WptrRekickMax=3,RestartRetryFirstUs=1000000,RestartRetryMaxUs=32000000};
+    uint32_t wptr_rekicks_=0;
+    /* The numbering the last recovery without a restart went back to: a second one there means the CP is not healthy. */
+    uint32_t idle_rebase_=0;bool idle_rebased_=false;
+    /* A failed restart (NativeAdrenoRecoverAgain): when to look again, the wait before that, whether the hang was a stranded ring's. */
+    bool restart_failed_=false,restart_stranded_=false;
+    uint64_t restart_retry_at_=0;uint32_t restart_backoff_us_=0;
+    bool cpIdleOnFirstRing();
+    IOReturn restartFailed(bool stranded,const NativeAdrenoRingClock *clock);
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptSeedTimeoutUs=2000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,

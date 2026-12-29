@@ -185,7 +185,12 @@ public:
     /* The same for a secondary ring, after the GPU restart programmed the first one: no register is written, the ring is emptied and
      * its numbering continues at `completed`; its write pointer waits for the switch that brings the CP back. */
     IOReturn restartSecondary(uint32_t completed);
+    /* Moves the fence numbering back to `completed` on a ring the CP has finished and stands idle on, so that lower numbers can be
+     * issued again. No register is written and the ring's pointers stay. */
+    IOReturn rebase(uint32_t completed);
     void dropSeed() {seed_pending_=false;}
+    /* CP_RB_WPTR does not hold the write pointer this ring published (a write the GMU's AHB fence dropped); kick() gives it again. */
+    bool writePointerLost();
     /* The fence value the CP last wrote, read even when the ring is poisoned (the recovery's starting point). */
     IOReturn fenceValue(uint32_t *value);
     /* Words without a timestamp fence, for the restart's CP init and secure-mode packets (a7xx_cp_init and a6xx_hw_init send theirs

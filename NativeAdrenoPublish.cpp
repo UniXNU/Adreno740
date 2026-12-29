@@ -515,8 +515,9 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result,fault[0]);
                 if(record) {
                     char text[88];
-                    snprintf(text,sizeof text,"hang #%u end st=%x restart=%x fence=%u replay=%u guilty=%u",
-                             recovery,uint32_t(status),uint32_t(result.status),result.fence,result.replayed,result.guilty?1:0);
+                    snprintf(text,sizeof text,"hang #%u end st=%x restart=%x fence=%u replay=%u guilty=%u idle=%u",
+                             recovery,uint32_t(status),uint32_t(result.status),result.fence,result.replayed,result.guilty?1:0,
+                             native_adreno_idle_recover[0]);
                     recoveryLine(text);
                 }
                 native_adreno_recovery[3]=result.fence;native_adreno_recovery[4]=uint32_t(status?status:result.status);

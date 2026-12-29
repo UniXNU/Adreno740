@@ -130,6 +130,8 @@ public:
     void noteTimeout(const uint32_t progress[6]);
     /* The last trigger failed at the write of STOP itself. A trigger refused earlier changed nothing the CP acts on and may be tried again. */
     bool doubtful() const {return doubtful_;}
+    /* No switch is in flight and the CP has nothing left: STOP clear, RBBM_STATUS idle, RPTR == WPTR (output) and no CP_HW_FAULT. */
+    bool parked(uint32_t *hw_wptr) const;
     uint32_t readCntl() const;   /* CP_CONTEXT_SWITCH_CNTL as the hardware holds it (all ones when unreadable); STOP set means a switch is not done */
     uint32_t target() const {return next_;}
     /* After a GPU reset: `ring` is the one the CP runs and nothing is in flight. */

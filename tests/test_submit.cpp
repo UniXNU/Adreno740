@@ -1473,6 +1473,67 @@ int main()
             }
             CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0 && oob.acquires==oob.releases);
         }
+        /* Case 2b: a second-ring job the CP never got to, on a board whose restart is unsupported (fuxi, 2026-12-29 t=521 s). */
+        for(const unsigned mode:{0u,1u,2u}) {   /* 0: the CP stands idle, 1: it is busy and ends later, 2: busy, gpu-recover without a second look */
+            oob=OobTracker{};oob.auto_r0_rptr=false;
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
+            NativeAdrenoRingIo oob_rio{&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr};
+            CHECK(p.ring.detach()==kIOReturnSuccess);
+            CHECK(p.ring.attach(&oob_rio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000)==kIOReturnSuccess);
+            CHECK(low.attachSecondary(&ringio,&ringcache,lowmem,sizeof(lowmem),0x200000,lowfence,sizeof(lowfence),0x208008)==kIOReturnSuccess);
+            CHECK(p.ring.setPreempt(0x300000,0x400000,0x108008)==kIOReturnSuccess &&
+                  low.setPreempt(0x500000,0x600000,0x208008)==kIOReturnSuccess);
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io={&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr,&oob,oobAcq,oobRel};
+            setup.pages={{0x300000,0x500000},{0x400000,0x600000},{rec[0],rec[1]},{info[0],info[1]}};
+            setup.now=cnow;setup.clock=&cp;setup.mode=2;
+            CHECK(p.submit.setPreemption(&p.ring,&low,setup,true)==kIOReturnSuccess);
+            auto writeTbl=[](void *,uint64_t)->IOReturn{return kIOReturnSuccess;};
+            CHECK(p.submit.setTableSwitching(2,writeTbl,nullptr)==kIOReturnSuccess);
+            if(mode==2)p.submit.setRecoverMode(NativeAdrenoRecoverRetrySwitch|NativeAdrenoRecoverIdle);
+            NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0,next=0;
+            cp.regs[0x08a0]=0;clock_us=100;
+            p.submit.nextPriority(1);
+            CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==kIOReturnSuccess);
+            clock_us+=1100000;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.deadReason()==1);
+            const uint32_t at=p.ring.writePointer();
+            fencemem[0]=at;cp.regs[0x0806]=at;cp.regs[0x0821]=0;cp.regs[0x0210]=mode?1u<<23:1u;
+            bool hung=false;
+            CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);
+            static unsigned restarts;restarts=0;
+            auto unsupported=[](void *,NativeAdrenoRing *,uint32_t)->IOReturn{++restarts;return kIOReturnUnsupported;};
+            NativeAdrenoRecovery got{};
+            const IOReturn first=p.submit.recover(unsupported,nullptr,&ringclock,&got,0);
+            if(mode) {
+                CHECK(first!=kIOReturnSuccess && restarts==1 && p.submit.poisoned());
+                CHECK(p.submit.submit(&p.vm,&buffer,1,7,&next,&ringclock)!=kIOReturnSuccess);
+                cp.regs[0x0210]=1u;clock_us+=900000;
+                CHECK(p.submit.hangCheck(&hung)==kIOReturnNotReady && !hung);
+                clock_us+=200000;
+                if(mode==2) {
+                    CHECK(p.submit.hangCheck(&hung)==kIOReturnNotReady && !hung);
+                    continue;
+                }
+                CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);
+                CHECK(p.submit.recover(unsupported,nullptr,&ringclock,&got,0)==kIOReturnSuccess);
+            } else CHECK(first==kIOReturnSuccess);
+            /* The job now sits on the first ring under its own number, and the client goes on. */
+            CHECK(restarts==(mode?1u:0u) && !p.submit.poisoned() && got.replayed==1 && !got.guilty && oob.depth==0);
+            CHECK(p.ring.lastSubmitted()==lf && p.ring.writePointer()!=at && cp.regs[0x0807]==p.ring.writePointer());
+            CHECK(fencemem[1]==lf-1 && p.submit.fencePending(lf));
+            fencemem[0]=p.ring.writePointer();fencemem[1]=lf;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0);
+            CHECK(p.submit.submit(&p.vm,&buffer,1,7,&next,&ringclock)==kIOReturnSuccess && next==lf+1);
+            /* A write pointer the register lost is given again before the ring is called hung. */
+            cp.regs[0x0807]=0;
+            for(unsigned k=0;k<4 && cp.regs[0x0807]!=p.ring.writePointer();++k)CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
+            CHECK(cp.regs[0x0807]==p.ring.writePointer());
+            fencemem[0]=p.ring.writePointer();fencemem[1]=next;
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0 && oob.acquires==oob.releases);
+        }
         {
             oob=OobTracker{};
             Path p;CHECK(exposed(p)==kIOReturnSuccess);
