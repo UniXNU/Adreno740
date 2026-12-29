@@ -69,6 +69,8 @@ class NativeAdrenoRing final {
      * ring->restore_wptr), which restoreWptr() does. secondary_: this ring never programs CP_RB_* (the CP has one ring register
      * set; the second ring's base, read-pointer shadow and control word reach it through its preemption record). */
     bool preempt_=false,secondary_=false,restore_wptr_=false;
+    /* restorePreemptState's words end at seed_end_ and the CP had not read them when its wait ended. */
+    bool seed_pending_=false;uint32_t seed_end_=0;
     /* Whether this ring's write pointer may be written to the register now: the CP runs this ring and no switch is in flight (msm's
      * a6xx_flush writes CP_RB_WPTR only for cur_ring, and not while a6xx_in_preempt). The first ring starts as the one the CP runs. A
      * ring that is not current appends its words and leaves restore_wptr_ for the switch's arrival. */
@@ -79,6 +81,7 @@ class NativeAdrenoRing final {
     IOReturn poison();
     IOReturn writeWptr(uint32_t value);
     IOReturn readRptr(uint32_t *);
+    IOReturn awaitSeed(uint64_t (*now_us)(void *),void *clock_cookie,uint64_t start,uint32_t timeout_us);
     IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
@@ -131,7 +134,9 @@ public:
      * or appends a re-bracketed CP_CONTEXT_SWITCH_YIELD before CP_SET_MARKER(0x100) and advances CP_RB_WPTR when next_ == hw_wptr. */
     IOReturn nudgePreemptYield(uint32_t hw_wptr);
     /* Re-seeds this ring's volatile GX-domain SQE preemption pseudo-registers (CP_SET_PSEUDO_REG + CP_SET_AMBLE) and waits for
-     * RPTR == WPTR before triggering a 0 -> 1 preemption out of an idle ring whose GX domain may have IFPC-collapsed. */
+     * RPTR == WPTR before triggering a 0 -> 1 preemption out of an idle ring whose GX domain may have IFPC-collapsed. After a
+     * timeout the words stay in the ring: while nothing was added behind them and GX stayed on, the next call gives the write
+     * pointer again and waits for the same words. dropSeed() forgets them, for a caller that let GX go. */
     IOReturn restorePreemptState(uint64_t (*now_us)(void *),void *clock_cookie,uint32_t timeout_us);
     /* Fills this ring's preemption record (msm's a6xx_preempt_record): its base, its read-pointer shadow, its BV shadow, its CP_RB_CNTL
      * and the write pointer the CP resumes at. */
@@ -180,6 +185,7 @@ public:
     /* The same for a secondary ring, after the GPU restart programmed the first one: no register is written, the ring is emptied and
      * its numbering continues at `completed`; its write pointer waits for the switch that brings the CP back. */
     IOReturn restartSecondary(uint32_t completed);
+    void dropSeed() {seed_pending_=false;}
     /* The fence value the CP last wrote, read even when the ring is poisoned (the recovery's starting point). */
     IOReturn fenceValue(uint32_t *value);
     /* Words without a timestamp fence, for the restart's CP init and secure-mode packets (a7xx_cp_init and a6xx_hw_init send theirs

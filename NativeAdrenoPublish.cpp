@@ -311,6 +311,7 @@ struct Published {
     IOLock *wake_lock=nullptr;
     FenceWaiter *waiters=nullptr;
     thread_call_t fence_call=nullptr;
+    thread_call_t retry_call=nullptr;   /* a completion pass shortly after a ring switch was refused */
     /* The board hands its GPU interrupts to native_adreno_gpu_interrupt (seen once one asked for a pass); until then, or with
      * gpu-fence-wake=0, a waiter pauses on the board's clock instead. */
     volatile bool interrupts=false;
@@ -543,6 +544,20 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
             }
         }
         IOLockUnlock(g.lock);
+        /* Refused ring switches since the last line, for the first ones and then each time the count doubles. */
+        {
+            static uint32_t reported=0;
+            const uint32_t refused=native_adreno_switch_refused[0];
+            if(refused!=reported && (reported<8 || refused>=reported*2)) {
+                char text[88];
+                snprintf(text,sizeof text,"switch refused %u oob=%u seed=%u/%u reg=%u st=%x made=%u max=%uus",refused,
+                         native_adreno_switch_refused[1],native_adreno_switch_refused[2],native_adreno_switch_refused[3],
+                         native_adreno_switch_refused[4],native_adreno_switch_refused[5],native_adreno_switch_refused[7],
+                         native_adreno_switch_refused[6]);
+                recoveryLine(text);
+                reported=refused;
+            }
+        }
         /* msm's hangcheck_handler retires here too ("workaround for missing irq"): a fence whose interrupt was lost still wakes its
          * waiters and moves the rings within one period. */
         fencePass(true);
@@ -2221,6 +2236,19 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         g.wake_by_interrupt=by_interrupt!=0;
         g.wake_lock=IOLockAlloc();
         g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;
+        g.retry_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;
+    }
+    /* gpu-recover: NativeAdrenoRecoverMode, all of it by default. */
+    {
+        uint32_t recover=NativeAdrenoRecoverAll;
+        PE_parse_boot_argn("gpu-recover",&recover,sizeof recover);
+        submit->setRecoverMode(recover);
+        submit->setSwitchRetry([](void *) {
+            if(!g.retry_call)return;
+            uint64_t at=0;
+            clock_interval_to_deadline(2,NSEC_PER_MSEC,&at);
+            (void)thread_call_enter_delayed(g.retry_call,at);
+        },nullptr);
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */

@@ -73,6 +73,7 @@ class NativeAdrenoPreempt final {
     uint32_t loaded_=0;   /* the ring the CP runs */
     uint32_t next_=0;     /* the ring a switch in flight goes to */
     bool armed_=false;    /* a switch was triggered and its STOP bit not yet seen cleared */
+    bool doubtful_=false; /* the write of STOP was refused: whether the CP took it is unknown */
     bool attached_=false,keepalive_=false,oob_held_=false;
     uint64_t (*now_us_)(void *)=nullptr;
     void *clock_cookie_=nullptr;
@@ -127,6 +128,8 @@ public:
     bool rearm(uint32_t cntl);
     /* The switch in flight did not finish: the log row takes the CP's IB state (progress) and the registers, and the switch ends as timed out. */
     void noteTimeout(const uint32_t progress[6]);
+    /* The last trigger failed at the write of STOP itself. A trigger refused earlier changed nothing the CP acts on and may be tried again. */
+    bool doubtful() const {return doubtful_;}
     uint32_t readCntl() const;   /* CP_CONTEXT_SWITCH_CNTL as the hardware holds it (all ones when unreadable); STOP set means a switch is not done */
     uint32_t target() const {return next_;}
     /* After a GPU reset: `ring` is the one the CP runs and nothing is in flight. */

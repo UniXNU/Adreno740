@@ -59,6 +59,7 @@ extern "C" {volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
  * idle, is a job waiting for the switch, not a CP that stopped. */
 extern "C" {volatile uint32_t native_adreno_stall_ring[10];}
 extern "C" {volatile uint32_t native_adreno_switch_timeout[2][30];volatile uint32_t native_adreno_switch_timeouts;volatile uint32_t native_adreno_preempt_nudges;}
+extern "C" {volatile uint32_t native_adreno_switch_refused[8];}
 /* 16 words of the IB at start, from 12 dwords before the dword the thread has reached (size minus what remains). */
 static void peekIb(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t remaining,volatile uint32_t *slot)
 {
@@ -704,19 +705,12 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
          * idle (GX may have collapsed and wiped volatile SQE pseudo-registers), re-seed Ring 0's CP_SET_PSEUDO_REG + CP_SET_AMBLE
          * and wait for consumption before triggering 0 -> 1. */
         if(preempt_.hasOob()) {
-            if(!preempt_.holdOob()) {
-                preempt_.noteSkipped();
-                markPreemptDead(1);
-                return;
-            }
+            if(!preempt_.holdOob()) {switchRefused(1,kIOReturnNotReady,now);return;}
             if(loaded==0 && i==1 && !high) {
                 uint64_t (*const now_fn)(void *)=clock && clock->now_us?clock->now_us:(preempt_setup_.now?preempt_setup_.now:clock_now_);
                 void *const now_cookie=clock && clock->now_us?clock->cookie:(preempt_setup_.now?preempt_setup_.clock:clock_cookie_);
-                if(ring(0)->restorePreemptState(now_fn,now_cookie,PreemptSeedTimeoutUs)!=kIOReturnSuccess) {
-                    preempt_.noteSkipped();
-                    markPreemptDead(1);
-                    return;
-                }
+                const IOReturn seeded=ring(0)->restorePreemptState(now_fn,now_cookie,PreemptSeedTimeoutUs);
+                if(seeded) {switchRefused(seeded==kIOReturnTimeout?2:3,seeded,now);return;}
             }
         }
         (void)incoming->writePreemptWptr(preempt_setup_.pages.record_cpu[i]);
@@ -724,13 +718,37 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
         (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
-        if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
-        /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
-         * jobs already queued on it are replayed by the restart the hang check asks for. */
-        preempt_.noteSkipped();
-        markPreemptDead(1);
+        if(preempt_.trigger(i,true)) {switchSettled(now);incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
+        switchRefused(4,kIOReturnIOError,now);
         return;
     }
+    /* Nothing waits for a switch any more: the window a refused one kept open is let go. */
+    if(retry_since_us_ && !preempt_.inFlight() && preempt_.loaded()==0) {
+        retry_since_us_=0;ring(0)->dropSeed();preempt_.releaseOob();
+    }
+}
+/* a6xx_preempt_trigger has no refusal: its writes are repeated until the GMU's fence lets them through, and only a watchdog gives up. Here a
+ * refused attempt ends with the CP still on its ring, so the next pass makes another; the OOB window stays open for it, which keeps GX on
+ * and the words the first ring was given valid. */
+void NativeAdrenoSubmit::switchRefused(uint32_t cause,IOReturn status,uint64_t now)
+{
+    preempt_.noteSkipped();
+    native_adreno_switch_refused[0]=native_adreno_switch_refused[0]+1;
+    if(cause<5)native_adreno_switch_refused[cause]=native_adreno_switch_refused[cause]+1;
+    native_adreno_switch_refused[5]=uint32_t(status);
+    const bool passing=status==kIOReturnTimeout || status==kIOReturnNoResources || cause==1 || (cause==4 && !preempt_.doubtful());
+    if(!(recover_mode_&NativeAdrenoRecoverRetrySwitch) || !now || !passing) {markPreemptDead(1);return;}
+    if(!retry_since_us_)retry_since_us_=now;
+    if(now-retry_since_us_>PreemptSwitchTimeoutUs) {markPreemptDead(1);return;}
+    if(retry_soon_)retry_soon_(retry_cookie_);
+}
+void NativeAdrenoSubmit::switchSettled(uint64_t now)
+{
+    if(!retry_since_us_)return;
+    const uint64_t us=now>retry_since_us_?now-retry_since_us_:0;
+    if(us>native_adreno_switch_refused[6])native_adreno_switch_refused[6]=uint32_t(us>UINT32_MAX?UINT32_MAX:us);
+    native_adreno_switch_refused[7]=native_adreno_switch_refused[7]+1;
+    retry_since_us_=0;
 }
 /* The interrupt's side: a completed switch makes its ring the loaded one and gives that ring's write pointer. */
 bool NativeAdrenoSubmit::completeSwitch()
@@ -2048,6 +2066,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
     (void)preempt_.releaseKeepalive();
     preempt_.releaseOob();
+    retry_since_us_=0;
+    if(ring(0))ring(0)->dropSeed();
     if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;__atomic_fetch_add(&recovery_epoch_,1u,__ATOMIC_RELEASE);bumpSurfaceGenOverflow();checkDisplayWatch(true);}
 }
 

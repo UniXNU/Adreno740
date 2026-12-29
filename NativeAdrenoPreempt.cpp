@@ -197,6 +197,7 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
     keepalive_=true;
     if(io_.barrier(io_.cookie)) {(void)releaseKeepalive();if(loaded_==0)releaseOob();return false;}
     const uint64_t info=rings_.smmu_info[ring],record=rings_.record[ring];
+    doubtful_=false;
     event_=openEvent(ring);
     if(io_.write32(io_.cookie,PreemptSmmuInfo,(uint32_t)info) ||
         io_.write32(io_.cookie,PreemptSmmuInfo+1,(uint32_t)(info>>32)) ||
@@ -205,7 +206,7 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
         {stats_.faulted++;closeEvent(3);(void)releaseKeepalive();if(loaded_==0)releaseOob();return false;}
     if(io_.barrier(io_.cookie)) {stats_.faulted++;closeEvent(3);(void)releaseKeepalive();if(loaded_==0)releaseOob();return false;}
     const uint32_t cntl=CntlStop|CntlLevel1|CntlSkipSaveRestore|(uses_gmem?CntlUsesGmem:0);
-    if(io_.write32(io_.cookie,PreemptCntl,cntl)) {stats_.faulted++;closeEvent(3);(void)releaseKeepalive();if(loaded_==0)releaseOob();return false;}
+    if(io_.write32(io_.cookie,PreemptCntl,cntl)) {doubtful_=true;stats_.faulted++;closeEvent(3);(void)releaseKeepalive();if(loaded_==0)releaseOob();return false;}
     event_[6]=native_adreno_diag?readCntl():cntl;
     next_=ring;armed_=true;
     trigger_us_=now_us_?now_us_(clock_cookie_):0;
@@ -279,7 +280,7 @@ bool NativeAdrenoPreempt::complete()
 }
 void NativeAdrenoPreempt::restart(uint32_t ring)
 {
-    loaded_=ring;next_=ring;armed_=false;event_=nullptr;
+    loaded_=ring;next_=ring;armed_=false;doubtful_=false;event_=nullptr;
     (void)releaseKeepalive();
     if(loaded_==0)releaseOob();
 }

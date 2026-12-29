@@ -1424,9 +1424,9 @@ int main()
             CHECK(oob.depth==0 && oob.acquires==1 && oob.releases==1 && p.ring.current());
             CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0);
         }
-        /* Case 2: Switch timeout / dead AND restorePreemptState failure NEVER leak OOB! */
-        {
-            oob=OobTracker{};oob.auto_r0_rptr=false;   /* RPTR never advances -> restorePreemptState times out */
+        /* Case 2: words the CP has not read yet are waited for again, not written again; OOB stays held meanwhile and is never leaked. */
+        for(const unsigned mode:{0u,1u,2u}) {   /* 0: read by the second pass, 1: never read, 2: gpu-recover=0 */
+            oob=OobTracker{};oob.auto_r0_rptr=false;
             Path p;CHECK(exposed(p)==kIOReturnSuccess);
             NativeAdrenoRing low;uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
             NativeAdrenoRingIo oob_rio{&cp,oobRingWrite,cread,cbarrier,nullptr,nullptr};
@@ -1442,12 +1442,35 @@ int main()
             CHECK(p.submit.setPreemption(&p.ring,&low,setup,true)==kIOReturnSuccess);
             auto writeTbl=[](void *,uint64_t)->IOReturn{return kIOReturnSuccess;};
             CHECK(p.submit.setTableSwitching(2,writeTbl,nullptr)==kIOReturnSuccess);
+            static unsigned asked;asked=0;
+            p.submit.setSwitchRetry([](void *){++asked;},nullptr);
+            if(mode==2)p.submit.setRecoverMode(0);
             NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t lf=0;
-            clock_us=100;
+            const uint32_t before=p.ring.writePointer();
+            cp.regs[0x08a0]=0;clock_us=100;
             p.submit.nextPriority(1);
             CHECK(p.submit.submit(&p.vm,&buffer,1,7,&lf,&ringclock)==kIOReturnSuccess);
-            CHECK(p.submit.deadReason()==1 && oob.depth==0 && oob.acquires==oob.releases);
-            lowfence[1]=lf;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            if(mode==2) {
+                CHECK(p.submit.deadReason()==1 && oob.depth==0 && oob.acquires==oob.releases && asked==0);
+                lowfence[1]=lf;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+            } else {
+                CHECK(p.submit.deadReason()==0 && oob.depth==1 && asked==1 && !(cp.regs[0x08a0]&1u));
+                CHECK(p.ring.writePointer()==((before+32u)&8191u));
+                if(mode==0) {
+                    fencemem[0]=p.ring.writePointer();clock_us+=2000;
+                    CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+                    CHECK(p.ring.writePointer()==((before+32u)&8191u) && (cp.regs[0x08a0]&1u) && p.submit.deadReason()==0);
+                    cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && low.current());
+                    lowfence[0]=low.writePointer();lowfence[1]=lf;oob.auto_r0_rptr=true;
+                    CHECK(p.submit.wait(lf,&ringclock,1000)==kIOReturnSuccess);
+                    cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && p.ring.current());
+                } else {
+                    clock_us+=1100000;
+                    CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+                    CHECK(p.submit.deadReason()==1 && p.ring.writePointer()==((before+32u)&8191u));
+                    lowfence[1]=lf;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+                }
+            }
             CHECK(p.submit.detach()==kIOReturnSuccess && oob.depth==0 && oob.acquires==oob.releases);
         }
         {

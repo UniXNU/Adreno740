@@ -91,6 +91,16 @@ struct NativeAdrenoSubmitStats {
  * unmapped handle, table pool or a range that includes unreadable bytes.
  * A failed ring commit that poisons the ring keeps every reference and the
  * submit object unusable; only an independent reset may reclaim them. */
+/* Boot argument gpu-recover, one bit each. */
+enum NativeAdrenoRecoverMode : uint32_t {
+    NativeAdrenoRecoverRetrySwitch = 1u,   /* try a ring switch again that was refused before the CP was told of it */
+    NativeAdrenoRecoverAll = NativeAdrenoRecoverRetrySwitch
+};
+/* Refused ring switches: [0] all, [1] no OOB window, [2] the first ring's preemption words not read in time, [3] those words not placed,
+ * [4] a restore register refused, [5] the last one's IOReturn, [6] the longest time a switch was refused before it was made (us),
+ * [7] switches made after a refusal. */
+extern "C" volatile uint32_t native_adreno_switch_refused[8];
+
 class NativeAdrenoSubmit final {
 public:
     /* Everything the switch needs beyond the rings: the GPU's register window for the trigger registers, the GPU addresses of
@@ -175,9 +185,16 @@ private:
     NativeAdrenoSubmitManifest pending_manifest_{}; /* off-stack scratch for obs3AuditSubmit */
     bool last_stranded_=false;
     uint32_t recovery_info_[4]={};   /* the last recovery: the hung job's ring (9: none), each ring's newest fence, the ring the CP ran */
-    /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
-     * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
-     * the first ring (stranded_: recover() starts from the oldest job that never ran). */
+    /* A switch refused before its STOP was written (GX not awake in time, the first ring's preemption words not read yet) changed nothing
+     * the CP acts on: it is tried again (retry_since_us_, the first refusal) for as long as the switch watchdog allows. A switch that
+     * cannot be made (that time is over, the write of STOP failed, or the CP did not finish one in time) leaves the second ring's jobs
+     * without a CP to run them. The ring is then given up (preempt_dead_, with the reason) and recover() replays what it holds on the
+     * first ring (stranded_: it starts from the oldest job that never ran). */
+    uint64_t retry_since_us_=0;
+    void (*retry_soon_)(void *)=nullptr;void *retry_cookie_=nullptr;
+    uint32_t recover_mode_=NativeAdrenoRecoverAll;
+    void switchRefused(uint32_t cause,IOReturn status,uint64_t now);
+    void switchSettled(uint64_t now);
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptSeedTimeoutUs=2000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
@@ -254,6 +271,10 @@ public:
      * 5 real-time; -1 not given). Only low and disabled (2, 3) go to ring 1; the rest, the unspecified included, stay on ring 0. */
     void nextPriority(int32_t priority) {next_priority_=priority>=0 && priority<=5?priority:-1;}
     void nextRole(int32_t role) {next_role_=role;}
+    /* What the driver does about a CP it cannot reach (NativeAdrenoRecoverMode), and the owner's hook for a refused switch: called with
+     * the submission lock held, it asks for a completion pass soon, which tries the switch again. */
+    void setRecoverMode(uint32_t mode) {recover_mode_=mode;}
+    void setSwitchRetry(void (*soon)(void *),void *cookie) {retry_soon_=soon;retry_cookie_=cookie;}
     bool lastRecoveryStranded() const {return last_stranded_;}
     uint32_t recoveryInfo(unsigned i) const {return i<4?recovery_info_[i]:0;}
     uint32_t deadReason() const {return preempt_dead_?dead_reason_:0;}

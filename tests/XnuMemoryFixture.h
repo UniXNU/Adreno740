@@ -148,7 +148,9 @@ public:
     }
     IOReturn prepare() {++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
     IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
-    void release() {--fixture.imports_live;delete this;}
+    unsigned retains=1;
+    void retain() {++retains;}
+    void release() {if(--retains)return;--fixture.imports_live;delete this;}
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();

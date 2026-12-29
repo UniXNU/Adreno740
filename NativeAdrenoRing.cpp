@@ -460,6 +460,13 @@ IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *),void *
     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
     if(status)return status;
+    const uint64_t start=now_us?now_us(clock_cookie):0;
+    /* The words of the last call, still the ring's newest: the write pointer again, then the same wait. */
+    if(seed_pending_ && next_==seed_end_) {
+        if(io_.barrier(io_.cookie))return poison();
+        if(writeWptr(next_))return kIOReturnIOError;
+        return awaitSeed(now_us,clock_cookie,start,timeout_us);
+    }
     const uint32_t used=(next_-rptr)&mask;
     /* 32 dwords (128 bytes = 4 * RingBlockBytes so the CP RPTR shadow advances cleanly to end):
      * THREAD_CONTROL(BOTH) + SET_MARKER(0x101) + THREAD_CONTROL(SYNC|BR) + SET_PSEUDO_REG + SET_AMBLE +
@@ -488,15 +495,21 @@ IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *),void *
     if(writeWptr(end))return kIOReturnIOError;
     next_=end;
     restore_wptr_=false;
-    const uint64_t start=now_us?now_us(clock_cookie):0;
+    seed_pending_=true;seed_end_=end;
+    return awaitSeed(now_us,clock_cookie,start,timeout_us);
+}
+IOReturn NativeAdrenoRing::awaitSeed(uint64_t (*now_us)(void *),void *clock_cookie,uint64_t start,uint32_t timeout_us)
+{
     for(uint32_t polls=0;;++polls) {
-        status=readRptr(&rptr);
+        uint32_t rptr=0;const IOReturn status=readRptr(&rptr);
         if(status)return status;
-        if(rptr==end)return kIOReturnSuccess;
+        if(rptr==seed_end_) {seed_pending_=false;return kIOReturnSuccess;}
         if(!secondary_ && io_.read32) {
+            /* A read the board refuses while GX comes up is no answer yet. */
             uint32_t hw_rptr=0;
-            if(io_.read32(io_.cookie,RingRptr,&hw_rptr))return poison();
-            if(hw_rptr==end) {rptr_shadow_=end;return kIOReturnSuccess;}
+            if(!io_.read32(io_.cookie,RingRptr,&hw_rptr) && hw_rptr==seed_end_) {
+                rptr_shadow_=seed_end_;seed_pending_=false;return kIOReturnSuccess;
+            }
         }
         if((now_us && now_us(clock_cookie)-start>=timeout_us) || polls>=timeout_us)return kIOReturnTimeout;
         IODelay(1);
@@ -530,7 +543,7 @@ IOReturn NativeAdrenoRing::restart(uint32_t completed)
     if(cache_.publish(cache_.cookie,fence_,fence_bytes_) || cache_.publish(cache_.cookie,ring_,ring_bytes_))return poison();
     IOReturn status=program();
     if(status)return status;
-    seqno_=completed;completed_=completed;
+    seqno_=completed;completed_=completed;seed_pending_=false;
     context_=0;reset_pending_=true;table_=0;table_pending_=false;
     return kIOReturnSuccess;
 }
