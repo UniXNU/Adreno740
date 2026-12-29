@@ -59,7 +59,8 @@ extern "C" {volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
  * idle, is a job waiting for the switch, not a CP that stopped. */
 extern "C" {volatile uint32_t native_adreno_stall_ring[10];}
 extern "C" {volatile uint32_t native_adreno_switch_timeout[2][30];volatile uint32_t native_adreno_switch_timeouts;volatile uint32_t native_adreno_preempt_nudges;}
-extern "C" {volatile uint32_t native_adreno_switch_refused[8];volatile uint32_t native_adreno_idle_recover[2];}
+extern "C" {volatile uint32_t native_adreno_switch_refused[8];volatile uint32_t native_adreno_idle_recover[2];
+volatile uint32_t native_adreno_surface_waits[5];}
 /* 16 words of the IB at start, from 12 dwords before the dword the thread has reached (size minus what remains). */
 static void peekIb(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t remaining,volatile uint32_t *slot)
 {
@@ -1270,6 +1271,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     lap(3);
     /* The ring this job goes to (the first ring alone unless the board turned the switch on). */
     const unsigned index=ringForNext(queue);
+    if(!index && next_first_ring_ && ringForPriority()) {
+        native_adreno_surface_waits[3]=native_adreno_surface_waits[3]+1;
+        if(next_owner_)native_adreno_surface_waits[4]=uint32_t(next_owner_);
+    }
     NativeAdrenoRing *const target=ring(index);
     {
         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};

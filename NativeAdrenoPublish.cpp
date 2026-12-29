@@ -1121,9 +1121,6 @@ extern "C" bool native_adreno_surface_fences(const NativeAdrenoScanoutSurface *k
     IOLockUnlock(g.lock);
     return ok;
 }
-/* Submissions that waited for a surface's writer on the other ring: [0] how many, [1] the longest wait (us), [2] waits that ended without it. */
-extern "C" volatile uint32_t native_adreno_surface_waits[3];
-volatile uint32_t native_adreno_surface_waits[3];
 static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
     const void *input,size_t inputSize,void *output,size_t outputSize,uint64_t *lockWait)
 {

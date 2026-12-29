@@ -105,6 +105,10 @@ extern "C" volatile uint32_t native_adreno_switch_refused[8];
 /* [0] recoveries without a GPU restart, [1] write pointers the hang check gave again. */
 extern "C" volatile uint32_t native_adreno_idle_recover[2];
 
+/* Submissions that waited for a surface's writer on the other ring: [0] how many, [1] the longest wait (us), [2] waits that ended without it.
+ * [3] submissions whose priority names the second ring and that took the first because their queue reaches surfaces, [4] the last one's pid. */
+extern "C" volatile uint32_t native_adreno_surface_waits[5];
+
 class NativeAdrenoSubmit final {
 public:
     /* Everything the switch needs beyond the rings: the GPU's register window for the trigger registers, the GPU addresses of
