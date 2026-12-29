@@ -253,6 +253,12 @@ public:
     /* The Metal GPU priority of the next submission's queue (MTLGPUPriority: 0 high, 1 normal, 2 low, 3 disabled, 4 normal-high,
      * 5 real-time; -1 not given). Only low and disabled (2, 3) go to ring 1; the rest, the unspecified included, stay on ring 0. */
     void nextPriority(int32_t priority) {next_priority_=priority>=0 && priority<=5?priority:-1;}
+    /* The ring a submission of this priority would go to now. */
+    unsigned ringFor(int32_t priority) {
+        const int32_t kept=next_priority_;nextPriority(priority);
+        const unsigned index=preemption()?ringForPriority():0;
+        next_priority_=kept;return index;
+    }
     void nextRole(int32_t role) {next_role_=role;}
     bool lastRecoveryStranded() const {return last_stranded_;}
     uint32_t recoveryInfo(unsigned i) const {return i<4?recovery_info_[i]:0;}

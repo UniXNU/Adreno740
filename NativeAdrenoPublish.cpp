@@ -654,6 +654,7 @@ public:
     IOReturn handleGlSurfaceMethod(uint32_t selector,IOExternalMethodArguments *arguments);
     bool mount(bool kernel);
     IOReturn importDescriptor(IOMemoryDescriptor *,uint64_t *handle);
+    IOReturn writerFence(const uint64_t *first_pa,unsigned count,uint64_t *fence);
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
@@ -2018,25 +2019,33 @@ extern "C" IOReturn native_adreno_service_import(IOUserClient *client,IOMemoryDe
     AGXDeviceUserClient *connection=OSDynamicCast(AGXDeviceUserClient,client);
     return connection?connection->importDescriptor(descriptor,handle):kIOReturnBadArgument;
 }
-/* Waits until every submission made so far that may write the surface whose first page is first_pa has finished, on either ring and by any
- * client. A service that reads a surface calls it before it submits: its own ring says nothing about the other one's work. Sleeps. */
-extern "C" IOReturn native_adreno_service_wait_writers(uint64_t first_pa,uint32_t timeout_ms)
+/* The newest fence that still has to pass before the service's next submission may use the surfaces whose first pages are given: that of
+ * the last submission on the other ring that may write one of them, by any client (0: none). Submissions of the service's own ring come
+ * before its next one and each begins with a wait for idle and a cache invalidation. The caller sleeps on the fence with WaitFence. */
+IOReturn AGXDeviceUserClient::writerFence(const uint64_t *first_pa,unsigned count,uint64_t *fence)
 {
-    if(!g.published || !g.submit)return kIOReturnNotReady;
-    NativeAdrenoSurfaceFenceInfo info{};
+    if(!fence)return kIOReturnBadArgument;
+    *fence=0;
+    if(!first_pa || owningTask_!=nullptr)return kIOReturnBadArgument;
+    IOReturn status=kIOReturnSuccess;
+    uint32_t newest=0;
     IOLockLock(g.lock);
-    const bool known=g.submit->surfaceFenceProgress(first_pa,0,0,&info);
-    IOLockUnlock(g.lock);
-    if(!known)return kIOReturnNotReady;
-    for(uint32_t waited=0;;++waited) {
-        uint32_t done[2]={info.ring_done[0],info.ring_done[1]},epoch=info.recovery_epoch;
-        if(waited && !g.submit->hwRingDoneLockFree(done,&epoch))return kIOReturnNotReady;
-        bool pending=false;
-        for(unsigned i=0;i<2;++i)pending=pending || (info.surf_target[i] && int32_t(done[i]-info.surf_target[i])<0);
-        if(!pending || epoch!=info.recovery_epoch)return kIOReturnSuccess;   /* a restart replays or drops what was pending */
-        if(waited>=timeout_ms)return kIOReturnTimeout;
-        IOSleep(1);
+    if(!live_ || !g.submit)status=kIOReturnNotReady;
+    const unsigned own=status?0:g.submit->ringFor(core_->submitPriority());
+    for(unsigned i=0;i<count && !status;++i) {
+        NativeAdrenoSurfaceFenceInfo info{};
+        if(!g.submit->surfaceFenceProgress(first_pa[i],0,0,&info)) {status=kIOReturnNotReady;break;}
+        const uint32_t target=info.surf_target[own?0:1];
+        if(target && (!newest || int32_t(target-newest)>0))newest=target;
     }
+    IOLockUnlock(g.lock);
+    if(!status)*fence=newest;
+    return status;
+}
+extern "C" IOReturn native_adreno_service_writer_fence(IOUserClient *client,const uint64_t *first_pa,unsigned count,uint64_t *fence)
+{
+    AGXDeviceUserClient *connection=OSDynamicCast(AGXDeviceUserClient,client);
+    return connection?connection->writerFence(first_pa,count,fence):kIOReturnBadArgument;
 }
 extern "C" void native_adreno_note_property_read(const char *key)
 {
