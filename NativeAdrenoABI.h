@@ -35,6 +35,8 @@ enum {
     NativeAdrenoMethodSubmitManifest = 19,
     NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoMethodSubmitManifestFlex = 21,
+    NativeAdrenoMethodMapCompanion = 22,   /* another process's compressed companion of a surface, mapped into the caller */
+    NativeAdrenoMethodUnmapCompanion = 23,
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
     NativeAdrenoAbiMaxManifestFlexBuffers = 32,
@@ -59,6 +61,7 @@ enum {
     NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
     NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21: variable-packed SubmitManifestFlex (up to 32 IBs + 160 24B HasCpuTags accesses, <= 4080 B) */
     NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
+    NativeAdrenoParamsMapCompanion = 1 << 16,  /* Methods 22 and 23 */
     NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
 };
 enum {
@@ -250,6 +253,19 @@ struct NativeAdrenoAbiSurfaceGenQuery {
 struct NativeAdrenoAbiSurfaceGenReply {
     uint64_t gen;             /* ((uint64_t)overflow_gen << 32) | entry_gen; 0 if untracked/unmapped */
 };
+/* The UBWC companion its producer paired with a surface (SetMetadata "UBWC"), for a consumer in another process: mapped read-only into the
+ * caller, which imports it like any surface. The same companion has one mapping per connection; every map call is undone by an unmap. */
+struct NativeAdrenoAbiMapCompanion {
+    uint64_t surface;         /* page aligned address of the surface in the caller */
+};
+struct NativeAdrenoAbiMapCompanionReply {
+    uint64_t address;
+    uint64_t bytes;
+    uint32_t pixel_offset, pixel_pitch, flag_pitch, reserved;
+};
+struct NativeAdrenoAbiUnmapCompanion {
+    uint64_t address;
+};
 /* M4.9 R2-1: Single 64-byte cache-line record at offset 0 of the global 4 KiB RO status page. */
 enum {
     NativeAdrenoStatusPageType   = 0x53544154u, /* 'STAT' for IOConnectMapMemory64 */
@@ -287,6 +303,7 @@ static_assert(NativeAdrenoAbiMaxManifestFlexWireBytes + 8 <= 4096,
               "ABI submit manifest flex plus tunnel header fits XNU io_struct_inband_t");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8, "ABI surface gen query layout");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenReply) == 8, "ABI surface gen reply layout");
+static_assert(sizeof(NativeAdrenoAbiMapCompanionReply) == 32, "ABI companion map reply layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitScoped) == 32 + 24 * NativeAdrenoAbiScopedMaxBuffers, "ABI scoped submit layout");

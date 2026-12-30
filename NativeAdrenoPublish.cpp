@@ -631,6 +631,10 @@ void NativeAdrenoPoolView::free()
     if(!tracked)NativeAdrenoPoolRelease(grant);
 }
 
+/* The display driver's registry of companions (QcomDpu9FuxiScanout.cpp): the one paired with the surface of this first page, retained and prepared. */
+extern "C" bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa,IOMemoryDescriptor **out_comp,uint32_t *out_total_bytes,
+    uint32_t *out_pixel_offset,uint32_t *out_pixel_pitch,uint32_t *out_flag_pitch) __attribute__((weak));
+
 class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
     bool live_=false;
@@ -659,6 +663,12 @@ class AGXDeviceUserClient : public IOUserClient {
     View *views_=nullptr;   /* on the heap, grown to the highest token (growViews) */
     size_t view_capacity_=0;
     bool growViews(uint32_t token);
+    /* Companions mapped into the client's task (NativeAdrenoMethodMapCompanion), under g.lock. */
+    struct Companion {IOMemoryDescriptor *memory;IOMemoryMap *map;uint32_t uses;};
+    Companion companions_[48]{};
+    IOReturn mapCompanion(uint64_t surface,NativeAdrenoAbiMapCompanionReply *reply);
+    IOReturn unmapCompanion(uint64_t address);
+    void dropCompanions();
     void dropViews(uint32_t token);
     static IOReturn action(OSObject *target,void *reference,IOExternalMethodArguments *arguments);
     IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
@@ -833,10 +843,80 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
     views_=made;view_capacity_=size;
     return true;
 }
+IOReturn AGXDeviceUserClient::mapCompanion(uint64_t surface,NativeAdrenoAbiMapCompanionReply *reply)
+{
+    if(!surface || (surface&4095))return kIOReturnBadArgument;
+    if(!&native_dpu_retain_ubwc_companion)return kIOReturnUnsupported;
+    uint64_t first=0;
+    if(IOMemoryDescriptor *page=IOMemoryDescriptor::withAddressRange(surface,4096,kIODirectionOut,current_task())) {
+        if(page->prepare()==kIOReturnSuccess) {
+            IOByteCount length=0;
+            first=page->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
+            page->complete();
+        }
+        page->release();
+    }
+    if(!first)return kIOReturnVMError;
+    IOMemoryDescriptor *memory=nullptr;
+    uint32_t bytes=0;
+    if(!native_dpu_retain_ubwc_companion(first,&memory,&bytes,&reply->pixel_offset,&reply->pixel_pitch,&reply->flag_pitch) || !memory)
+        return kIOReturnNotFound;
+    IOMemoryMap *map=nullptr;
+    IOReturn status=kIOReturnNoResources;
+    for(int pass=0;pass<2;++pass) {
+        IOLockLock(g.lock);
+        Companion *slot=nullptr;
+        for(Companion &c:companions_) {
+            if(c.memory==memory) {slot=&c;break;}
+            if(!c.memory && !slot)slot=&c;
+        }
+        if(slot && (slot->memory==memory || map)) {
+            if(!slot->memory) {*slot={memory,map,0};memory=nullptr;map=nullptr;}
+            ++slot->uses;
+            reply->address=slot->map->getAddress();reply->bytes=slot->map->getLength();
+            status=kIOReturnSuccess;
+        }
+        IOLockUnlock(g.lock);
+        if(!slot || status==kIOReturnSuccess || pass)break;
+        /* Mapping takes the task's VM locks: not under the driver's. */
+        map=memory->createMappingInTask(current_task(),0,kIOMapAnywhere|kIOMapReadOnly);
+        if(!map) {status=kIOReturnNoMemory;break;}
+    }
+    if(map)map->release();
+    if(memory) {memory->complete();memory->release();}
+    return status;
+}
+IOReturn AGXDeviceUserClient::unmapCompanion(uint64_t address)
+{
+    Companion gone{};
+    bool found=false;
+    IOLockLock(g.lock);
+    for(Companion &c:companions_)if(c.memory && c.map->getAddress()==address) {
+        found=true;
+        if(!--c.uses) {gone=c;c={};}
+        break;
+    }
+    IOLockUnlock(g.lock);
+    if(gone.map)gone.map->release();
+    if(gone.memory) {gone.memory->complete();gone.memory->release();}
+    return found?kIOReturnSuccess:kIOReturnBadArgument;
+}
+void AGXDeviceUserClient::dropCompanions()
+{
+    for(;;) {
+        Companion gone{};
+        IOLockLock(g.lock);
+        for(Companion &c:companions_)if(c.memory) {gone=c;c={};break;}
+        IOLockUnlock(g.lock);
+        if(!gone.memory)return;
+        gone.map->release();gone.memory->complete();gone.memory->release();
+    }
+}
 IOReturn AGXDeviceUserClient::clientClose()
 {
     if(glSurfaceOnly_)releaseGlSurfaceState();
     dropViews(0);
+    dropCompanions();
     IOLockLock(g.lock);
     waitRetireIdleLocked();
     IOReturn status=kIOReturnSuccess;
@@ -870,6 +950,7 @@ void AGXDeviceUserClient::free()
 {
     if(glSurfaceOnly_)releaseGlSurfaceState();
     dropViews(0);
+    dropCompanions();
     if(views_) {IODelete(views_,View,view_capacity_);views_=nullptr;view_capacity_=0;}
     /* Still live only when a teardown failed: its objects stay referenced by the VM and the ring, so the core is kept, not freed. */
     if(core_ && !live_) {delete core_;core_=nullptr;}
@@ -1482,6 +1563,22 @@ IOReturn AGXDeviceUserClient::runTimed(uint32_t method,const void *input,size_t 
         row[0]=note.count;row[1]=uint32_t(proc_selfpid());
         for(uint32_t i=0;i<NativeAdrenoNoteWords;++i)row[2+i]=i<note.count?note.words[i]:0;
         return kIOReturnSuccess;
+    }
+    if(method==NativeAdrenoMethodMapCompanion) {
+        if(!input || input_size!=sizeof(NativeAdrenoAbiMapCompanion) || !output || output_size!=sizeof(NativeAdrenoAbiMapCompanionReply))
+            return kIOReturnBadArgument;
+        NativeAdrenoAbiMapCompanion request{};
+        memcpy(&request,input,sizeof(request));
+        NativeAdrenoAbiMapCompanionReply reply{};
+        const IOReturn status=live_ && !kernel_?mapCompanion(request.surface,&reply):kIOReturnNotReady;
+        if(!status)memcpy(output,&reply,sizeof(reply));
+        return status;
+    }
+    if(method==NativeAdrenoMethodUnmapCompanion) {
+        if(!input || input_size!=sizeof(NativeAdrenoAbiUnmapCompanion) || output_size)return kIOReturnBadArgument;
+        NativeAdrenoAbiUnmapCompanion request{};
+        memcpy(&request,input,sizeof(request));
+        return unmapCompanion(request.address);
     }
     if(method==NativeAdrenoMethodSetPriority) {
         /* The GPU priorities this process's Metal queues asked for (MTLGPUPriority numbering): the frontend reports its queues'

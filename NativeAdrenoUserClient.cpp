@@ -249,7 +249,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         NativeAdrenoParamsSubmitManifestFlex |
         (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|
         (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
-        NativeAdrenoParamsImportUncachedProbe;
+        NativeAdrenoParamsImportUncachedProbe | NativeAdrenoParamsMapCompanion;
     params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
