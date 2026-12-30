@@ -488,6 +488,9 @@ IOReturn NativeAdrenoUserClient::getSurfaceGen(const NativeAdrenoAbiSurfaceGenQu
     reply->gen=submit_->querySurfaceGen(target.first_pa,target.mid_pa,target.last_pa,target.byte_len);
     return kIOReturnSuccess;
 }
+/* The board's log in memory a reset keeps (UniXNU-fuxi package/BootLog.c). */
+extern "C" void proc_selfname(char *, int);
+extern "C" void fuxi_ramoops_note(const char *fmt,...) __attribute__((weak_import));
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
 {
@@ -695,6 +698,11 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmitScoped *
         queue_base_+request->queue,&fence,clock,scoped_imports,imports,import_count,manifest);
     if(status)return nativeAdrenoSubmitRejected(status,NativeAdrenoSubmitBackend,
         UINT32_MAX,0,0,request->buffer_count,0,0,queue_base_+request->queue);
+    if(&fuxi_ramoops_note) {
+        char name[24]="";proc_selfname(name,sizeof(name));
+        fuxi_ramoops_note("G+ %u %s[%d] n=%u ib=%llx/%x",fence,name,proc_selfpid(),request->buffer_count,
+            (unsigned long long)buffers[request->buffer_count-1].iova,uint32_t(buffers[request->buffer_count-1].bytes));
+    }
     reply->fence=fence;
     return kIOReturnSuccess;
 }

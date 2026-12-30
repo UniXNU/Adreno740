@@ -1002,8 +1002,10 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
     preempt_on_=true;
     return kIOReturnSuccess;
 }
+extern "C" void fuxi_ramoops_note(const char *fmt,...) __attribute__((weak_import));
 IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
 {
+    if(&fuxi_ramoops_note)fuxi_ramoops_note("G- %u",job.fence);
     IOReturn status=kIOReturnSuccess;
     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
     /* A process's address space that was taken out of use keeps every buffer it mapped (NativeAdrenoVm::failAt), so its job has
