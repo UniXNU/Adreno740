@@ -385,7 +385,18 @@ int main()
         SpinCtx c2{0,local_fence,seq,0,0};
         const NativeAdrenoRingClock clk2{&c2,spin_now,spin_idle};
         CHECK(r.wait(seq,&clk2,100,nullptr)==NativeAdrenoRingFenceTimeout && c2.idles==1);
-        std::puts("PASS optional fence spin wait (default off, clamp, early completion, idle fallback)");
+
+        /* spin_us > timeout_us caps spinning at timeout_us and times out with zero idle() calls. */
+        r.setSpinUs(200);
+        SpinCtx c3{0,local_fence,seq,0,0};
+        const NativeAdrenoRingClock clk3{&c3,spin_now,spin_idle};
+        CHECK(r.wait(seq,&clk3,50,nullptr)==NativeAdrenoRingFenceTimeout && c3.idles==0 && c3.t>=60);
+
+        /* timeout_us == 0 never spins or invokes idle(). */
+        SpinCtx c4{0,local_fence,seq,0,0};
+        const NativeAdrenoRingClock clk4{&c4,spin_now,spin_idle};
+        CHECK(r.wait(seq,&clk4,0,nullptr)==NativeAdrenoRingFenceTimeout && c4.idles==0 && c4.t==20);
+        std::puts("PASS optional fence spin wait (default off, clamp, early completion, idle fallback, timeout cap)");
     }
 
 }
