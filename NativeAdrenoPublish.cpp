@@ -2288,6 +2288,15 @@ extern "C" bool native_adreno_preempt_stats(uint32_t *out)
     }
     return true;
 }
+/* For a look at a hung GPU (kern.unixnu_gpu_peek): NativeAdrenoSubmit::peekOldest. */
+extern "C" int native_adreno_peek_oldest(uint64_t iova,uint32_t *out,uint32_t count)
+{
+    if(!g.published || !g.submit)return kIOReturnNotReady;
+    IOLockLock(g.lock);
+    const IOReturn status=g.submit->peekOldest(iova,out,count);
+    IOLockUnlock(g.lock);
+    return status;
+}
 /* The board's submission clock in us, for the logs written outside the submit path (0 before the GPU is published). */
 extern "C" uint64_t native_adreno_now_us(void)
 {

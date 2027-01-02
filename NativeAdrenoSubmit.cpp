@@ -1519,6 +1519,17 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
         log(stall_fence,3,pending,r0&0xffff,w0);
     }
 }
+IOReturn NativeAdrenoSubmit::peekOldest(uint64_t iova,uint32_t *out,size_t count) const
+{
+    if(!out || !count)return kIOReturnBadArgument;
+    const Job *job=nullptr;
+    for(const auto &other:jobs_)if(other.active && (!job || (int32_t)(other.fence-job->fence)<0))job=&other;
+    if(!job)return kIOReturnNotReady;
+    if(iova)return (job->vm?job->vm:vm_)->peekWordsUncached(iova,out,count);
+    for(size_t i=0;i<count;++i)
+        out[i]=i==0?(uint32_t)job->owner:i==1?job->fence:i==2?(uint32_t)job->word_count:i-3<job->word_count?job->words[i-3]:0;
+    return kIOReturnSuccess;
+}
 /* The CP snapshot of a stalled fence (native_adreno_stall, _stall_mem, _stall_ring, and a stall log entry). */
 void NativeAdrenoSubmit::snapshot(uint32_t next,uint32_t waited,uint64_t now,uint64_t pending,NativeAdrenoRing *stalled)
 {

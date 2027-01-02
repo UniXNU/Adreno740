@@ -417,6 +417,9 @@ public:
      * since the last check while work is pending and the CP made no progress either (a6xx_progress: IB1/IB2 base and remaining words, at
      * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). */
     IOReturn hangCheck(bool *hung);
+    /* Words of the memory of the oldest unfinished job, by its GPU address. Address 0: its process, its fence, the number of its ring
+     * words and those words (the packets that name its command buffers). */
+    IOReturn peekOldest(uint64_t iova,uint32_t *out,size_t count) const;
     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */
